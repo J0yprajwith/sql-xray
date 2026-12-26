@@ -59,7 +59,11 @@ export function App() {
               }}
             >
               <option value={-1} disabled>Your own query</option>
-              {EXAMPLES.map((e, i) => <option key={e.title} value={i}>{e.title}</option>)}
+              {[...new Set(EXAMPLES.map((e) => e.group))].map((group) => (
+                <optgroup key={group} label={group}>
+                  {EXAMPLES.map((e, i) => e.group === group && <option key={e.title} value={i}>{e.title}</option>)}
+                </optgroup>
+              ))}
             </select>
           </label>
           <Editor sql={sql} onChange={setSql} onRun={() => runQuery(sql)} error={error} busy={busy} />

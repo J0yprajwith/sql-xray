@@ -1,32 +1,34 @@
-import type { ColType, Expr, Row, Value } from './ast.ts'
+import type { ColType, Expr, Frame, Row, Value } from './ast.ts'
 
 export const TRUE: Expr = { kind: 'lit', value: 1, type: 'BOOLEAN' }
 export const FALSE: Expr = { kind: 'lit', value: 0, type: 'BOOLEAN' }
 
 export function children(e: Expr): Expr[] {
   switch (e.kind) {
-    case 'lit': case 'col': return []
+    case 'lit': case 'col': case 'outer': return []
     case 'bin': return [e.left, e.right]
     case 'not': case 'neg': case 'isnull': case 'cast': return [e.arg]
     case 'in': return [e.arg, ...e.list]
     case 'like': return [e.arg, e.pattern]
     case 'case': return [...e.whens.flatMap((w) => [w.when, w.then]), ...(e.otherwise ? [e.otherwise] : [])]
     case 'func': return e.args
-    case 'agg': return e.arg ? [e.arg] : []
+    case 'agg': case 'sub': return e.arg ? [e.arg] : []
+    case 'win': return [...e.args, ...e.partition, ...e.order.map((o) => o.expr)]
   }
 }
 
 /** Rebuild an expression with `f` applied to each direct child. */
 export function mapChildren(e: Expr, f: (child: Expr) => Expr): Expr {
   switch (e.kind) {
-    case 'lit': case 'col': return e
+    case 'lit': case 'col': case 'outer': return e
     case 'bin': return { ...e, left: f(e.left), right: f(e.right) }
     case 'not': case 'neg': case 'isnull': case 'cast': return { ...e, arg: f(e.arg) }
     case 'in': return { ...e, arg: f(e.arg), list: e.list.map(f) }
     case 'like': return { ...e, arg: f(e.arg), pattern: f(e.pattern) }
     case 'case': return { ...e, whens: e.whens.map((w) => ({ when: f(w.when), then: f(w.then) })), otherwise: e.otherwise && f(e.otherwise) }
     case 'func': return { ...e, args: e.args.map(f) }
-    case 'agg': return { ...e, arg: e.arg && f(e.arg) }
+    case 'agg': case 'sub': return { ...e, arg: e.arg && f(e.arg) }
+    case 'win': return { ...e, args: e.args.map(f), partition: e.partition.map(f), order: e.order.map((o) => ({ ...o, expr: f(o.expr) })) }
   }
 }
 
@@ -40,6 +42,18 @@ export function columnsOf(e: Expr, into = new Set<string>()): Set<string> {
 export function tablesOf(e: Expr): Set<string> {
   return new Set([...columnsOf(e)].map((id) => id.slice(0, id.indexOf('.'))))
 }
+
+/** Swap columns for the expressions they stand for. */
+export function substitute(e: Expr, by: ReadonlyMap<string, Expr>): Expr {
+  if (e.kind === 'col') return by.get(e.id) ?? e
+  return mapChildren(e, (c) => substitute(c, by))
+}
+
+/** True when any part of the expression passes the test. */
+export function some(e: Expr, test: (part: Expr) => boolean): boolean {
+  return test(e) || children(e).some((c) => some(c, test))
+}
+export const hasOuter = (e: Expr) => some(e, (x) => x.kind === 'outer')
 
 export function splitAnd(e: Expr | null): Expr[] {
   if (!e) return []
@@ -81,7 +95,24 @@ export function show(e: Expr, parent = 0): string {
     case 'func': return `${e.name}(${e.args.map((a) => show(a)).join(', ')})`
     case 'cast': return `CAST(${show(e.arg)} AS ${e.type})`
     case 'agg': return `${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${e.arg ? show(e.arg) : '*'})`
+    case 'outer': return e.id.startsWith('#') ? e.name : e.id
+    case 'sub': return e.mode === 'scalar' ? e.text : e.mode === 'exists' ? `EXISTS ${e.text}` : wrap(4, `${show(e.arg!, 4)} IN ${e.text}`)
+    case 'win': {
+      const args = e.args.length ? e.args.map((a) => show(a)).join(', ') : e.fn === 'COUNT' ? '*' : ''
+      const inside = [
+        ...(e.partition.length ? [`PARTITION BY ${e.partition.map((p) => show(p)).join(', ')}`] : []),
+        ...(e.order.length ? [`ORDER BY ${e.order.map((o) => show(o.expr) + (o.desc ? ' DESC' : '')).join(', ')}`] : []),
+        ...(e.frame ? [showFrame(e.frame)] : []),
+      ]
+      return `${e.fn}(${args}) OVER (${inside.join(' ')})`
+    }
   }
+}
+
+export function showFrame(f: Frame) {
+  const edge = (e: Frame['start']) =>
+    e.kind === 'current' ? 'CURRENT ROW' : `${e.kind === 'unbounded' ? 'UNBOUNDED' : Math.abs(e.offset)} ${e.offset < 0 ? 'PRECEDING' : 'FOLLOWING'}`
+  return `${f.unit.toUpperCase()} BETWEEN ${edge(f.start)} AND ${edge(f.end)}`
 }
 
 // ── functions ──────────────────────────────────────────────────────
@@ -101,6 +132,8 @@ export const FUNCTIONS: Record<string, Fn> = {
   UPPER: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => asciiCase(String(s), true) },
   LOWER: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => asciiCase(String(s), false) },
   LENGTH: { args: ['TEXT'], type: 'INTEGER', strict: true, run: ([s]) => [...String(s)].length },
+  TRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/^ +| +$/g, '') },
+  REPLACE: { args: ['TEXT', 'TEXT', 'TEXT'], type: 'TEXT', strict: true, run: ([s, from, to]) => (from === '' ? s : String(s).replaceAll(String(from), () => String(to))) },
   ABS: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.abs(n as number) },
   ROUND: { args: ['number', 'INTEGER?'], type: 'REAL', strict: true, run: ([n, digits = 0]) => roundTo(n as number, digits as number) },
   SUBSTR: { args: ['TEXT', 'INTEGER', 'INTEGER?'], type: 'TEXT', strict: true, run: ([s, start, length]) => substr(String(s), start as number, length as number | undefined) },
@@ -129,9 +162,13 @@ function substr(s: string, start: number, length?: number) {
 
 export type Compiled = (row: Row) => Value
 
+/** The current values of the outer columns that a running subquery can see. */
+export type Params = Map<string, { value: Value }>
+const NO_PARAMS: Params = new Map()
+
 /** Compile an expression to a closure. `slots` says where each column sits in the row. */
-export function compile(e: Expr, slots: Map<string, number>): Compiled {
-  const sub = (x: Expr) => compile(x, slots)
+export function compile(e: Expr, slots: Map<string, number>, params: Params = NO_PARAMS): Compiled {
+  const sub = (x: Expr) => compile(x, slots, params)
   switch (e.kind) {
     case 'lit': {
       const v = e.value
@@ -224,7 +261,12 @@ export function compile(e: Expr, slots: Map<string, number>): Compiled {
         return values.includes(null) ? null : fn.run(values)
       }
     }
-    case 'agg': throw new Error('Aggregates are computed by the Aggregate operator')
+    case 'outer': {
+      const box = params.get(e.id)
+      if (!box) throw new Error(`${e.id} is only known while its outer query runs`)
+      return () => box.value
+    }
+    case 'agg': case 'win': case 'sub': throw new Error(`"${e.kind}" expressions are computed by their own operators`)
   }
 }
 

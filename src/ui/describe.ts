@@ -9,6 +9,7 @@ export const rows = (n: number) => `${count(n)} row${Math.round(n) === 1 ? '' : 
 const sortText = (keys: SortKey[]) => keys.map((k) => show(k.expr) + (k.desc ? ' DESC' : '')).join(', ')
 const named = (p: { table: string; alias: string }) => (p.alias === p.table ? p.table : `${p.table} ${p.alias}`)
 const JOIN_NAME: Record<Join['algo'], string> = { nested: 'nested loop', hash: 'hash join', index: 'index join' }
+const JOIN_TYPE: Record<Join['type'], string> = { inner: '', left: 'left ', full: 'full ', semi: 'semi ', anti: 'anti ' }
 const capital = (s: string) => s[0].toUpperCase() + s.slice(1)
 
 export function title(p: Plan): string {
@@ -16,10 +17,15 @@ export function title(p: Plan): string {
     case 'scan': return `Read ${named(p)}`
     case 'indexScan': return `Index scan ${named(p)}`
     case 'lookup': return `Look up ${named(p)}`
-    case 'join': return p.type === 'left' ? `Left ${JOIN_NAME[p.algo]}` : capital(JOIN_NAME[p.algo])
+    case 'join': return capital(JOIN_TYPE[p.type] + JOIN_NAME[p.algo])
+    case 'apply': return p.once ? 'Subquery, run once' : 'Subquery per row'
+    case 'window': return 'Window'
+    case 'append': return 'One after the other'
+    case 'setOp': return p.type === 'intersect' ? 'Keep shared rows' : 'Remove matching rows'
+    case 'single': return 'One empty row'
     case 'filter': return 'Filter'
     case 'aggregate': return p.keys.length ? 'Group' : 'Aggregate'
-    case 'project': return 'Output columns'
+    case 'project': return p.as ? `Subquery ${p.as}` : 'Output columns'
     case 'distinct': return 'Remove duplicates'
     case 'sort': return 'Sort'
     case 'topN': return `Keep top ${p.limit + p.offset}`
@@ -32,11 +38,16 @@ export function title(p: Plan): string {
 export function detail(p: Plan): string {
   switch (p.op) {
     case 'scan': return p.filter ? show(p.filter) : 'every row'
-    case 'indexScan': return [p.cond, ...splitAnd(p.filter)].map((e) => show(e)).join(' AND ')
+    case 'indexScan': return [...splitAnd(p.cond), ...splitAnd(p.filter)].map((e) => show(e)).join(' AND ') || `in ${p.column} order`
     case 'lookup': return [`${p.alias}.${p.column} = ${show(p.key)}`, ...splitAnd(p.filter).map((e) => show(e))].join(' AND ')
     case 'join': return p.on ? show(p.on) : 'every pair'
+    case 'apply': return p.mode === 'scalar' ? p.text : `${p.mode === 'in' ? `${show(p.arg!)} IN` : 'EXISTS'} ${p.text}`
+    case 'window': return p.fns.map((f) => f.text).join(', ')
+    case 'append': return 'every row of both'
+    case 'setOp': return p.type === 'intersect' ? 'INTERSECT' : 'EXCEPT'
+    case 'single': return ''
     case 'filter': return show(p.pred)
-    case 'aggregate': return [...p.keys.map((k) => show(k.expr)), ...p.aggs.map((a) => a.id.slice(5))].join(', ')
+    case 'aggregate': return [...p.keys.map((k) => show(k.expr)), ...p.aggs.map((a) => a.text)].join(', ')
     case 'project': return p.items.map((i) => i.name).join(', ')
     case 'distinct': return 'on every column'
     case 'sort': case 'topN': return sortText(p.keys)
@@ -51,18 +62,34 @@ export function explain(p: Plan): string {
     case 'scan':
       return p.filter ? `Reads all of ${p.table} from start to end and keeps the rows that pass the filter.` : `Reads all of ${p.table} from start to end.`
     case 'indexScan':
-      return `Walks down the B+ tree on ${p.table}.${p.column} to the first match, then follows the leaves until the condition stops being true. Other rows are never read.`
+      if (p.points) return `Walks down the B+ tree on ${p.table}.${p.column} once for each value in the list. Other rows are never read.`
+      if (!p.cond) return `Reads ${p.table} through the B+ tree on ${p.column}, from the ${p.reverse ? 'largest' : 'smallest'} value ${p.reverse ? 'down' : 'up'}, so the rows come out sorted.`
+      return `Walks down the B+ tree on ${p.table}.${p.column} to the ${p.reverse ? 'last' : 'first'} match, then follows the leaves ${p.reverse ? 'backwards ' : ''}until the condition stops being true. Other rows are never read.`
     case 'lookup':
       return `Runs once for every row coming in from the other side of the join. Each time, it walks the B+ tree on ${p.table}.${p.column} straight to the matching rows.`
     case 'join': {
-      const left = p.type === 'left' ? ' Rows from the first input that match nothing are kept, with NULLs filled in.' : ''
+      const left = {
+        inner: '',
+        left: ' Rows from the first input that match nothing are kept, with NULLs filled in.',
+        full: ' Rows from either input that match nothing are kept, with NULLs filled in.',
+        semi: ' It keeps each row of the first input that has a partner, and stops looking after finding one.',
+        anti: ' It keeps only the rows of the first input that have no partner.',
+      }[p.type]
       if (p.algo === 'nested') return `Compares every row of one input with every row of the other. The work is one size multiplied by the other, which is why it grows so quickly.${left}`
       if (p.algo === 'hash') return `Puts one input in a hash table, then looks up each row of the other. The work is the two sizes added together instead of multiplied.${left}`
       return `Takes each row of the first input and finds its partners through an index, so the second table is never read in full.${left}`
     }
+    case 'apply':
+      return p.once
+        ? "Runs the subquery on the side a single time and remembers the answer, because it's the same for every row."
+        : 'Runs the whole subquery on the side again for every row coming in. The work below it is multiplied by the number of rows.'
+    case 'window': return 'Sorts the rows into partitions, then works out a value for each row by looking at the ones around it. Every row is kept.'
+    case 'append': return 'Hands on every row of the first input, then every row of the second.'
+    case 'setOp': return `Remembers every row of the second input, then goes through the first and keeps the ones that ${p.type === 'intersect' ? 'are' : "aren't"} there. Repeats are dropped.`
+    case 'single': return 'A SELECT without FROM still needs one row to work from.'
     case 'filter': return 'Checks each row and drops the ones that fail.'
     case 'aggregate': return p.keys.length ? 'Collects rows into groups in a hash table, and updates the totals for a group as each row arrives.' : 'Runs through every row to work out one line of totals.'
-    case 'project': return 'Works out the columns in your SELECT list. This is so cheap that it counts as no work.'
+    case 'project': return p.as ? `The edge of the subquery called ${p.as}. It only renames columns.` : 'Works out the columns in the SELECT list. This is so cheap that it counts as no work.'
     case 'distinct': return 'Remembers every row it has let through and drops repeats.'
     case 'sort': return 'Has to see every row before it can hand on the first one. The work is the number of comparisons made.'
     case 'topN': return `Keeps the best ${p.limit + p.offset} rows seen so far in a heap. Most new rows lose to the worst one kept, which takes a single comparison.`

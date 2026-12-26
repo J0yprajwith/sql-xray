@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { DEFAULT_INDEXES, ROW_COUNTS, random, tiffin } from '../src/data/tiffin.ts'
-import { SqlError, analyze, query } from '../src/engine/index.ts'
+import { RULES, SqlError, analyze, query } from '../src/engine/index.ts'
 import type { Analysis } from '../src/engine/index.ts'
 import { mergeSort } from '../src/engine/executor.ts'
 import { walk } from '../src/engine/plan.ts'
@@ -12,6 +12,7 @@ const db = tiffin()
 const last = (a: Analysis) => a.steps.at(-1)!
 const nodes = <T extends Plan['op']>(a: Analysis, op: T) => [...walk(last(a).plan)].filter((p): p is Extract<Plan, { op: T }> => p.op === op)
 const run = (sql: string) => analyze(sql, db, { advise: false })
+const traces = EXAMPLES.map(({ title, sql }) => ({ title, trace: analyze(sql, db, { advise: false, budget: 15_000_000 }) }))
 
 test('the sample data is the same every time', () => {
   assert.deepEqual(Object.fromEntries([...db.tables].map(([name, t]) => [name, t.rows.length])), ROW_COUNTS)
@@ -19,14 +20,13 @@ test('the sample data is the same every time', () => {
 })
 
 test('the four-table example does thousands of times less work once optimized', () => {
-  const a = run(EXAMPLES[0].sql)
+  const a = traces[0].trace
   assert.ok(a.steps[0].work > 10_000_000)
   assert.ok(last(a).work < a.steps[0].work / 2000, `still ${last(a).work}`)
 })
 
 test('every example runs, returns rows and never ends up doing more work than it started with', () => {
-  for (const { title, sql } of EXAMPLES) {
-    const a = run(sql)
+  for (const { title, trace: a } of traces) {
     assert.ok(a.rows.length, title)
     assert.ok(last(a).work <= a.steps[0].work, title)
     assert.ok(!last(a).stopped, title)
@@ -81,6 +81,160 @@ test('merge sort is stable, correct and stays within its comparison limit', () =
   }
 })
 
+/** Every optimized plan has to agree with the plan as written. */
+const agrees = (sql: string, options = {}) => {
+  const a = analyze(sql, db, { advise: false, ...options })
+  const plain = analyze(sql, db, { advise: false, disabled: new Set(RULES.map((r) => r.id)) })
+  const key = (rows: Analysis['rows']) => rows.map((r) => JSON.stringify(r)).sort()
+  assert.deepEqual(key(a.rows), key(plain.rows), sql)
+  return a
+}
+
+test('EXISTS, IN and NOT EXISTS become joins that stop at the first match', () => {
+  const type = (where: string) => nodes(agrees(`SELECT d.id FROM riders d WHERE ${where}`), 'join')[0]?.type
+  assert.equal(type('EXISTS (SELECT 1 FROM orders o WHERE o.rider_id = d.id AND o.amount > 900)'), 'semi')
+  assert.equal(type('NOT EXISTS (SELECT 1 FROM orders o WHERE o.rider_id = d.id AND o.amount > 900)'), 'anti')
+  // For IN, running the subquery once and remembering its rows costs about the same, unless an index makes the join cheap.
+  assert.equal(type('d.id IN (SELECT rider_id FROM orders)'), undefined)
+  assert.equal(type('d.id IN (SELECT id FROM customers)'), 'semi')
+  assert.equal(type('d.id NOT IN (SELECT id FROM customers)'), 'anti')
+})
+
+test('NOT IN only becomes a join when neither side can be NULL', () => {
+  // rider_id has NULLs, and one NULL in the list means NOT IN is never true.
+  const risky = agrees('SELECT d.id FROM riders d WHERE d.id NOT IN (SELECT rider_id FROM orders WHERE amount > 1500)')
+  assert.equal(risky.rows.length, 0)
+  assert.equal(nodes(risky, 'join').length, 0)
+  assert.ok(nodes(risky, 'apply')[0].once)
+  const indexed = db.withIndexes([{ table: 'orders', column: 'rider_id' }])
+  const type = (sub: string) => nodes(analyze(`SELECT d.id FROM riders d WHERE d.id NOT IN (${sub})`, indexed, { advise: false }), 'join')[0]?.type
+  assert.equal(type('SELECT rider_id FROM orders'), undefined)
+  assert.equal(type('SELECT rider_id FROM orders WHERE rider_id IS NOT NULL'), 'anti')
+})
+
+test('one aggregate per outer row becomes one grouped join, and COUNT is still 0 for no rows', () => {
+  const a = agrees('SELECT c.id, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) AS n, (SELECT MAX(amount) FROM orders o WHERE o.customer_id = c.id) AS top FROM customers c')
+  assert.equal(nodes(a, 'apply').length, 0)
+  assert.equal(nodes(a, 'aggregate').length, 2)
+  const never = a.rows.filter((r) => r[2] === null)
+  assert.equal(never.length, 23)
+  assert.ok(never.every((r) => r[1] === 0))
+})
+
+test('a subquery tied to the outer row by anything but equality is left alone', () => {
+  const a = agrees('SELECT d.id, (SELECT COUNT(*) FROM riders e WHERE e.id <= d.id) AS so_far FROM riders d')
+  assert.equal(nodes(a, 'apply').length, 1)
+  assert.deepEqual(a.rows.slice(0, 3), [[1, 1], [2, 2], [3, 3]])
+  // The ON of a LEFT JOIN decides what gets NULLs, so a condition can't be taken out of it either.
+  const b = agrees('SELECT d.id FROM riders d WHERE EXISTS (SELECT 1 FROM restaurants r LEFT JOIN orders o ON o.restaurant_id = r.id AND o.rider_id = d.id WHERE o.id IS NULL)')
+  assert.equal(b.rows.length, 60)
+})
+
+test('a subquery stays a subquery when a few index lookups are cheaper than a join', () => {
+  const indexed = db.withIndexes([...DEFAULT_INDEXES, { table: 'orders', column: 'customer_id' }])
+  const sql = (id: string) => `SELECT c.id, (SELECT SUM(amount) FROM orders o WHERE o.customer_id = c.id) FROM customers c WHERE ${id}`
+  assert.equal(nodes(analyze(sql('c.id = 7'), indexed, { advise: false }), 'apply').length, 1)
+  assert.equal(nodes(analyze(sql('c.id > 7'), db, { advise: false }), 'apply').length, 0)
+})
+
+test('subqueries can be nested, and see every query around them', () => {
+  const { rows } = query(`
+    SELECT c.id FROM customers c
+    WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id
+                  AND NOT EXISTS (SELECT 1 FROM restaurants r WHERE r.id = o.restaurant_id AND r.city = c.city))`, db)
+  assert.deepEqual(rows, []) // the data only has orders from a restaurant in the customer's own city
+})
+
+test('the same alias can be used at every level without getting mixed up', () => {
+  assert.ok(agrees("SELECT o.id FROM orders o WHERE o.amount = (SELECT MAX(o.amount) FROM orders o WHERE o.status = 'cancelled')").rows.length > 0)
+  assert.ok(agrees('SELECT t.id FROM customers t JOIN (SELECT t.customer_id FROM orders t WHERE t.amount > 1500) x ON x.customer_id = t.id').rows.length > 0)
+  assert.ok(agrees('SELECT t.id FROM riders t WHERE EXISTS (SELECT 1 FROM orders t WHERE t.amount > 2500) AND t.id IN (SELECT t.id FROM customers t WHERE t.is_gold = 1)').rows.length > 0)
+})
+
+test('NULL never joins to NULL, whichever algorithm is used', () => {
+  for (const on of ['a.rating = b.rating', 'a.rating = b.rating AND a.city = b.city']) {
+    assert.equal(nodes(agrees(`SELECT a.id, b.id FROM restaurants a JOIN restaurants b ON ${on}`), 'join')[0].algo, 'hash')
+  }
+})
+
+test('reordering joins keeps conditions on a single table, even when filters were not moved early', () => {
+  const a = agrees("SELECT i.id FROM order_items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id AND c.city = 'Pune'", { disabled: new Set(['push']) })
+  assert.ok(a.steps.some((s) => s.id === 'reorder'))
+})
+
+test('filters reach the tables inside a subquery in FROM, WITH and UNION', () => {
+  const filters = (sql: string) => nodes(agrees(sql), 'scan').filter((s) => s.filter).length
+  assert.equal(filters("SELECT * FROM (SELECT city, name FROM customers) t WHERE city = 'Pune'"), 1)
+  assert.equal(filters("WITH t AS (SELECT city, COUNT(*) AS n FROM customers GROUP BY city) SELECT * FROM t WHERE city = 'Pune' AND n > 3"), 1)
+  assert.equal(filters("SELECT * FROM (SELECT city FROM customers UNION ALL SELECT city FROM riders) t WHERE city = 'Pune'"), 2)
+  // A LIMIT inside has already chosen its rows, so nothing may be filtered before it.
+  assert.equal(filters("SELECT * FROM (SELECT id, city FROM customers ORDER BY id LIMIT 50) t WHERE city = 'Pune'"), 0)
+})
+
+test('a constant from the optional side of an outer join is still NULL when nothing matched', () => {
+  const a = agrees('SELECT d.id, t.found FROM riders d LEFT JOIN (SELECT rider_id, 1 AS found FROM orders WHERE amount > 2500) t ON t.rider_id = d.id')
+  assert.ok(a.rows.some((r) => r[1] === null) && a.rows.some((r) => r[1] === 1))
+})
+
+test('RIGHT and FULL JOIN keep the rows they should, and get simpler when a filter allows it', () => {
+  const shape = (sql: string) => nodes(agrees(sql), 'join')[0].type
+  const from = 'SELECT r.id, d.id FROM restaurants r FULL JOIN riders d ON d.id = r.id'
+  assert.equal(shape(from), 'full')
+  assert.equal(shape(`${from} WHERE r.id < 70`), 'left')
+  assert.equal(shape(`${from} WHERE d.id < 50`), 'left')
+  assert.equal(shape(`${from} WHERE d.id < 50 AND r.id > 3`), 'inner')
+  assert.equal(query('SELECT r.id, d.id FROM riders d RIGHT JOIN restaurants r ON d.id = r.id', db).rows.length, 80)
+})
+
+test('window functions are worked out before filters that need them, and after filters on whole partitions', () => {
+  const a = agrees("SELECT * FROM (SELECT id, city, ROW_NUMBER() OVER (PARTITION BY city ORDER BY id) AS n FROM customers) t WHERE city = 'Pune' AND n <= 2")
+  assert.equal(a.rows.length, 2)
+  assert.equal(nodes(a, 'filter').length, 1)
+  assert.ok(nodes(a, 'scan')[0].filter)
+  const b = agrees('SELECT * FROM (SELECT id, city, SUM(id) OVER (PARTITION BY city) AS total FROM customers) t WHERE id < 10')
+  assert.equal(nodes(b, 'scan')[0].filter, null, 'dropping rows early would change the totals')
+})
+
+test('window frames count rows, and ties share a running total', () => {
+  const { rows } = query(`
+    SELECT v, SUM(v) OVER (ORDER BY v), SUM(v) OVER (ORDER BY v ROWS UNBOUNDED PRECEDING),
+           SUM(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), LAG(v, 1, 0) OVER (ORDER BY v),
+           RANK() OVER (ORDER BY v), DENSE_RANK() OVER (ORDER BY v), NTILE(3) OVER (ORDER BY v)
+    FROM (SELECT 1 AS v UNION ALL SELECT 2 UNION ALL SELECT 2 UNION ALL SELECT 5) t ORDER BY v`, db)
+  assert.deepEqual(rows, [[1, 1, 1, 3, 0, 1, 1, 1], [2, 5, 3, 5, 1, 2, 2, 1], [2, 5, 5, 9, 2, 2, 2, 2], [5, 10, 10, 7, 2, 4, 3, 3]])
+})
+
+test('what nothing uses is never worked out', () => {
+  const a = agrees('SELECT t.id FROM (SELECT id, RANK() OVER (ORDER BY city) AS place, (SELECT COUNT(*) FROM orders) AS n FROM customers) t')
+  assert.equal(nodes(a, 'window').length + nodes(a, 'apply').length, 0)
+})
+
+test('IN looks up each value in an index', () => {
+  const a = agrees('SELECT id, amount FROM orders WHERE id IN (5, 900, 5, NULL, 99999)')
+  assert.equal(nodes(a, 'indexScan')[0].points?.length, 5)
+  assert.equal(a.rows.length, 2)
+  assert.ok(last(a).work < 15)
+})
+
+test('an index in the right order replaces a sort, and LIMIT stops it early', () => {
+  const order = (sql: string) => nodes(agrees(sql), 'indexScan')[0]
+  const latest = run('SELECT id, placed_on FROM orders ORDER BY placed_on DESC LIMIT 5')
+  assert.ok(last(latest).work < 10)
+  assert.equal(nodes(latest, 'sort').length + nodes(latest, 'topN').length, 0)
+  assert.deepEqual(latest.rows.map((r) => r[1]), analyze('SELECT id, placed_on FROM orders ORDER BY placed_on DESC LIMIT 5', db, { disabled: new Set(['order']) }).rows.map((r) => r[1]))
+  assert.equal(order('SELECT id FROM orders ORDER BY id DESC')?.reverse, true)
+  // Ids are unique, so nothing after them in the ORDER BY can matter. Dates repeat, so the second key does.
+  assert.equal(order('SELECT id FROM orders ORDER BY id, amount DESC')?.column, 'id')
+  assert.equal(order('SELECT id FROM orders ORDER BY placed_on, amount DESC, id'), undefined)
+})
+
+test("an index can't replace a sort when its column has NULLs, because they aren't in the tree", () => {
+  const indexed = db.withIndexes([{ table: 'orders', column: 'rider_id' }])
+  const run = (sql: string) => analyze(sql, indexed, { advise: false })
+  assert.equal(run('SELECT rider_id FROM orders ORDER BY rider_id LIMIT 3').rows[0][0], null)
+  assert.equal(nodes(run('SELECT rider_id FROM orders WHERE rider_id > 2 ORDER BY rider_id LIMIT 3'), 'indexScan').length, 1)
+})
+
 test('sorting with a heap and sorting everything agree, even on ties', () => {
   for (const sql of ['SELECT id FROM orders ORDER BY status LIMIT 40 OFFSET 7', 'SELECT id FROM customers ORDER BY city DESC, is_gold LIMIT 25']) {
     const heap = analyze(sql, db, { advise: false })
@@ -99,8 +253,8 @@ test('LIMIT stops reading as soon as it has enough rows', () => {
 })
 
 test('estimates stay within a factor of two of what really happens on the examples', () => {
-  for (const { title, sql } of EXAMPLES) {
-    const step = last(run(sql))
+  for (const { title, trace } of traces) {
+    const step = last(trace)
     const expected = [...step.estimates.values()].reduce((sum, e) => sum + e.work, 0)
     const ratio = expected / step.work
     assert.ok(ratio > 0.5 && ratio < 2, `${title}: expected ${Math.round(expected)}, measured ${step.work}`)
@@ -109,10 +263,11 @@ test('estimates stay within a factor of two of what really happens on the exampl
 
 test('index advice is measured, and following it delivers what it promised', () => {
   const [first] = EXAMPLES
-  const before = analyze(first.sql, db)
+  const budget = 100_000 // the plan as written doesn't matter here, so don't wait for it
+  const before = analyze(first.sql, db, { budget })
   const best = before.advice[0]
   assert.ok(best.work < last(before).work)
-  const after = analyze(first.sql, db.withIndexes([...DEFAULT_INDEXES, best]))
+  const after = analyze(first.sql, db.withIndexes([...DEFAULT_INDEXES, best]), { budget })
   assert.equal(last(after).work, best.work)
   assert.deepEqual(after.rows, before.rows)
 })
@@ -143,7 +298,18 @@ test('mistakes get an explanation and a position', () => {
     ['SELECT id FROM orders WHERE amount >', /The query ends early/, ''],
     ["SELECT id FROM orders WHERE status = 'delivered", /never closed/, "'delivered"],
     ['DELETE FROM orders', /Only SELECT/, 'DELETE'],
-    ['SELECT * FROM (SELECT 1)', /Subqueries aren't supported/, '(SELECT'],
+    ['SELECT * FROM (SELECT 1)', /Expected a name for this subquery/, ''],
+    ['SELECT 1 UNION SELECT 1, 2', /UNION needs the same number of columns on both sides, but the first has 1 and the second has 2/, 'UNION'],
+    ['SELECT id FROM orders ORDER BY id UNION SELECT id FROM riders', /ORDER BY and LIMIT go at the very end/, 'UNION'],
+    ['SELECT city FROM riders UNION SELECT city FROM customers ORDER BY name', /you can only sort by a column of the result: city/, 'name'],
+    ['SELECT id FROM orders WHERE amount > (SELECT id, amount FROM orders)', /has to return one column, but this one returns 2/, '(SELECT'],
+    ['SELECT id FROM orders o WHERE EXISTS (SELECT 1 FROM riders d WHERE d.id = o.ridr_id)', /orders has no column called ridr_id\. Did you mean rider_id\?/, 'ridr_id'],
+    ['SELECT id FROM orders WHERE ROW_NUMBER() OVER (ORDER BY id) = 1', /Put this query in FROM/, 'ROW_NUMBER'],
+    ['SELECT RANK() FROM orders', /RANK needs a window/, 'RANK'],
+    ['SELECT ROW_NUMBER() OVER () FROM orders', /needs an ORDER BY inside OVER/, 'ROW_NUMBER'],
+    ['SELECT city, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) FROM customers c GROUP BY city', /c\.id, which has many values per group/, '(SELECT'],
+    ['WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a', /WITH defines a twice/, null],
+    ['SELECT c.id FROM customers c LEFT JOIN orders o ON o.id = (SELECT 1)', /in the ON of a LEFT JOIN/, 'orders'],
     ['SELECT SUM(name) FROM customers', /SUM needs numbers/, 'SUM'],
     ['SELECT NAMEOF(id) FROM customers', /no function called NAMEOF/, 'NAMEOF'],
     ['SELECT id FROM customers ORDER BY 4', /ORDER BY 4 points past the end/, null],
@@ -156,7 +322,7 @@ test('mistakes get an explanation and a position', () => {
       (e: unknown) => {
         assert.ok(e instanceof SqlError, `${sql} threw ${e}`)
         assert.match(e.message, message)
-        if (at !== null) assert.equal(e.pos, sql.lastIndexOf(at) === -1 || at === '' ? sql.length : at === '2' ? sql.length - 1 : sql.indexOf(at), sql)
+        if (at !== null) assert.equal(e.pos, sql.lastIndexOf(at) === -1 || at === '' ? sql.length : at === '2' ? sql.length - 1 : at === 'UNION' || at === 'ridr_id' || at === 'name' ? sql.lastIndexOf(at) : sql.indexOf(at), sql)
         return true
       },
     )

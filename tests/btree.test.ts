@@ -25,7 +25,10 @@ function check(tree: BPlusTree) {
   }
   visit(tree.root, 1, undefined, undefined)
   assert.deepEqual([...depths], [tree.height], 'leaves are at different depths')
-  leaves.forEach((leaf, i) => assert.equal(leaf.next, leaves[i + 1] ?? null, 'leaf chain is broken'))
+  leaves.forEach((leaf, i) => {
+    assert.equal(leaf.next, leaves[i + 1] ?? null, 'leaf chain is broken')
+    assert.equal(leaf.prev, leaves[i - 1] ?? null, 'leaf chain is broken going back')
+  })
   return leaves.flatMap((l) => l.keys)
 }
 
@@ -53,6 +56,9 @@ for (const order of [3, 4, 5, 32]) {
       const want = entries
         .filter(([k]) => (lo === undefined || (loOpen ? k > lo : k >= lo)) && (hi === undefined || (hiOpen ? k < hi : k <= hi)))
         .map(([, row]) => row)
+      const back: number[] = []
+      tree.scanBack({ lo, hi, loOpen, hiOpen }, (row) => (back.push(row), true))
+      assert.deepEqual(back, found.toReversed(), 'reading backwards gives the same rows in reverse')
       assert.deepEqual(found.sort((a, b) => a - b), want.sort((a, b) => a - b), `${loOpen ? '(' : '['}${lo}, ${hi}${hiOpen ? ')' : ']'}`)
     }
   })
@@ -68,5 +74,7 @@ test('B+ tree handles sorted input, text keys and early stops', () => {
   let visited = 0
   tree.scan({}, () => ++visited < 5)
   assert.equal(visited, 5)
+  tree.scanBack({ hi: 'k100' }, () => ++visited < 8)
+  assert.equal(visited, 8)
   assert.deepEqual(new BPlusTree().find(1), [])
 })

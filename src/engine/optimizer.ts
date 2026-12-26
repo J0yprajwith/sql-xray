@@ -1,17 +1,20 @@
 import type { Expr } from './ast.ts'
 import type { Catalog } from './catalog.ts'
 import { Estimator, columnVsConstant } from './estimate.ts'
-import { FALSE, TRUE, columnsOf, compile, joinAnd, mapChildren, show, splitAnd, tablesOf } from './expr.ts'
-import { aliasesOf, mapInputs, node, schema } from './plan.ts'
-import type { Bound, IndexScan, Join, Lookup, Plan, Scan } from './plan.ts'
+import { FALSE, FUNCTIONS, TRUE, columnsOf, compile, joinAnd, mapChildren, show, some, splitAnd, substitute, tablesOf } from './expr.ts'
+import { flattenSubqueries } from './flatten.ts'
+import { aliasesOf, mapExprs, mapInputs, node, schema, walk } from './plan.ts'
+import type { Bound, IndexScan, Join, Limit, Lookup, Plan, Scan, Sort, SortKey } from './plan.ts'
 
-export type RuleId = 'fold' | 'outer' | 'push' | 'index' | 'algorithm' | 'reorder' | 'topN' | 'prune'
+export type RuleId = 'fold' | 'flatten' | 'outer' | 'push' | 'index' | 'algorithm' | 'reorder' | 'order' | 'topN' | 'prune'
 
 interface Context {
   catalog: Catalog
   est: Estimator
   enabled: (id: RuleId) => boolean
   note: (text: string) => void
+  /** The price of a plan once every later rule has had its turn. */
+  priced: (plan: Plan) => number
 }
 
 export interface Rule {
@@ -38,9 +41,15 @@ export const RULES: Rule[] = [
     apply: foldConstants,
   },
   {
+    id: 'flatten',
+    title: 'Flatten subqueries',
+    why: 'As written, a subquery runs again for every row around it. If the answer never changes, once is enough. If it does, a join can often find all the answers in one pass.',
+    apply: (plan, ctx) => flattenSubqueries(plan, ctx),
+  },
+  {
     id: 'outer',
     title: 'Simplify outer joins',
-    why: 'A LEFT JOIN keeps unmatched rows by filling them with NULLs. If a later filter throws those rows away, a plain JOIN gives the same answer and can be reordered.',
+    why: 'An outer join keeps unmatched rows by filling them with NULLs. If a later filter throws those rows away, a plain JOIN gives the same answer and can be reordered.',
     apply: simplifyOuterJoins,
   },
   {
@@ -68,6 +77,12 @@ export const RULES: Rule[] = [
     apply: reorderJoins,
   },
   {
+    id: 'order',
+    title: 'Skip the sort',
+    why: 'An index is already in order. Reading a table through one can make a sort unnecessary, and with LIMIT the reading can stop after a few rows.',
+    apply: skipSorts,
+  },
+  {
     id: 'topN',
     title: 'Keep only the top rows',
     why: 'With ORDER BY and LIMIT, there is no need to sort everything. A small heap holds the best rows seen so far.',
@@ -86,16 +101,26 @@ export function optimize(written: Plan, catalog: Catalog, disabled: ReadonlySet<
   const steps: Step[] = [
     {
       id: 'written', title: 'As written', notes: [], plan: written,
-      why: 'This is what the SQL literally says: join the tables in the order they appear by comparing every pair of rows, then filter, group and sort.',
+      why: 'This is what the SQL literally says: join the tables in the order they appear by comparing every pair of rows, then filter, group and sort.' +
+        ([...walk(written)].some((p) => p.op === 'apply') ? ' Subqueries run again for every row.' : ''),
     },
   ]
   let plan = written
-  for (const rule of RULES) {
-    if (disabled.has(rule.id)) continue
+  const active = RULES.filter((r) => !disabled.has(r.id))
+  const context = (at: number, note: Context['note']): Context => ({
+    catalog, est, note, enabled: (id) => !disabled.has(id),
+    priced: (p) => {
+      est.learn(p)
+      const later = active.slice(at + 1).filter((r) => r.id !== 'prune') // dropping columns doesn't change the work
+      return est.total(later.reduce((q, rule, i) => rule.apply(q, context(at + 1 + i, () => {})), p))
+    },
+  })
+  for (const [at, rule] of active.entries()) {
     const notes: string[] = []
-    const next = rule.apply(plan, { catalog, est, enabled: (id) => !disabled.has(id), note: (t) => notes.push(t) })
+    const next = rule.apply(plan, context(at, (t) => notes.push(t)))
     if (!notes.length) continue // the rule found nothing to do
     plan = next
+    est.learn(plan)
     steps.push({ id: rule.id, title: rule.title, why: rule.why, notes, plan })
   }
   return steps
@@ -107,7 +132,7 @@ const NEGATED: Record<string, any> = { '=': '<>', '<>': '=', '<': '>=', '>=': '<
 
 export function fold(e: Expr): Expr {
   const x = mapChildren(e, fold)
-  if (x.kind === 'lit' || x.kind === 'col' || x.kind === 'agg') return x
+  if (x.kind === 'lit' || x.kind === 'col' || x.kind === 'outer' || x.kind === 'agg') return x
   if (x.kind === 'bin' && (x.op === 'AND' || x.op === 'OR')) {
     const [stops, passes] = x.op === 'AND' ? [FALSE, TRUE] : [TRUE, FALSE]
     const is = (side: Expr, lit: Expr) => side.kind === 'lit' && side.value !== null && !!side.value === (lit === TRUE)
@@ -118,14 +143,8 @@ export function fold(e: Expr): Expr {
   // NOT (a > b) is the same as a <= b, including when either side is NULL.
   if (x.kind === 'not' && x.arg.kind === 'bin' && x.arg.op in NEGATED) return { ...x.arg, op: NEGATED[x.arg.op] }
   if (x.kind === 'in' && x.list.length === 1) return { kind: 'bin', op: x.negated ? '<>' : '=', left: x.arg, right: x.list[0], type: 'BOOLEAN' }
-  if (!columnsOf(x).size && !hasAggregate(x)) return { kind: 'lit', value: compile(x, new Map())([]), type: x.type }
+  if (!some(x, (y) => y.kind === 'col' || y.kind === 'outer' || y.kind === 'agg')) return { kind: 'lit', value: compile(x, new Map())([]), type: x.type }
   return x
-}
-
-function hasAggregate(e: Expr): boolean {
-  let found = e.kind === 'agg'
-  mapChildren(e, (c) => ((found ||= hasAggregate(c)), c))
-  return found
 }
 
 function foldConstants(plan: Plan, ctx: Context): Plan {
@@ -161,10 +180,7 @@ function foldConstants(plan: Plan, ctx: Context): Plan {
         if (q.type === 'inner' && (isFalse(on) || q.left.op === 'empty' || q.right.op === 'empty')) return node({ op: 'empty', cols: schema(q) })
         return { ...q, on }
       }
-      case 'project': return { ...q, items: q.items.map((i) => ({ ...i, expr: f(i.expr) })) }
-      case 'aggregate': return { ...q, keys: q.keys.map((k) => ({ ...k, expr: f(k.expr) })), aggs: q.aggs.map((a) => ({ ...a, arg: f(a.arg) })) }
-      case 'sort': return { ...q, keys: q.keys.map((k) => ({ ...k, expr: f(k.expr) })) }
-      default: return q
+      default: return mapExprs(q, f)
     }
   }
   return visit(plan)
@@ -185,7 +201,7 @@ function nullsPropagateFrom(e: Expr): Set<string> {
     }
     case 'not': case 'neg': case 'cast': case 'in': return nullsPropagateFrom(e.arg)
     case 'like': return union(nullsPropagateFrom(e.arg), nullsPropagateFrom(e.pattern))
-    case 'func': return e.name === 'COALESCE' ? new Set() : union(...e.args.map(nullsPropagateFrom))
+    case 'func': return FUNCTIONS[e.name]?.strict ? union(...e.args.map(nullsPropagateFrom)) : new Set()
     default: return new Set()
   }
 }
@@ -199,20 +215,30 @@ function rejectsNullsFrom(e: Expr | null): Set<string> {
   return nullsPropagateFrom(e)
 }
 
+const side = (alias: string) => (alias.startsWith('#') ? 'the subquery' : `\`${alias}\``)
+
 function simplifyOuterJoins(plan: Plan, ctx: Context): Plan {
   const visit = (p: Plan, rejected: Set<string>): Plan => {
     if (p.op === 'filter') return node({ ...p, input: visit(p.input, union(rejected, rejectsNullsFrom(p.pred))) })
+    if (p.op === 'apply') return node({ ...p, input: visit(p.input, rejected), sub: visit(p.sub, new Set()) })
     if (p.op !== 'join') return mapInputs(p, (c) => visit(c, new Set()))
-    let type = p.type
-    if (type === 'left') {
-      const [killer] = intersect(rejected, aliasesOf(p.right))
-      if (killer) {
-        type = 'inner'
-        ctx.note(`A later condition needs a real value from \`${killer}\`, so its LEFT JOIN becomes a JOIN.`)
-      }
+    let { type, left, right } = p
+    const needs = (side: Plan) => [...intersect(rejected, aliasesOf(side))][0]
+    if (type === 'full') {
+      // Rows without a left partner have NULLs on the left, so needing a real value there rules them out. The same goes for the right.
+      const [l, r] = [needs(left), needs(right)]
+      if (l && r) ctx.note(`Later conditions need real values from both ${side(l)} and ${side(r)}, so the FULL JOIN becomes a JOIN.`)
+      else if (l || r) ctx.note(`A later condition needs a real value from ${side((l ?? r)!)}, so the FULL JOIN only has to keep the rows of that side.`)
+      if (l || r) type = l && r ? 'inner' : 'left'
+      if (r && !l) [left, right] = [right, left]
+    } else if (type === 'left' && needs(right)) {
+      type = 'inner'
+      ctx.note(`A later condition needs a real value from ${side(needs(right)!)}, so its outer join becomes a plain JOIN.`)
     }
-    const passedOn = type === 'inner' ? union(rejected, rejectsNullsFrom(p.on)) : rejected
-    return node({ ...p, type, left: visit(p.left, passedOn), right: visit(p.right, type === 'inner' ? passedOn : new Set()) })
+    // An inner or semi join also throws away whatever its own condition rejects.
+    const strict = type === 'inner' || type === 'semi'
+    const passedOn = strict ? union(rejected, rejectsNullsFrom(p.on)) : type === 'full' ? new Set<string>() : rejected
+    return node({ ...p, type, left: visit(left, passedOn), right: visit(right, type === 'inner' ? passedOn : new Set()) })
   }
   return visit(plan, new Set())
 }
@@ -251,7 +277,11 @@ function pushFilters(plan: Plan, ctx: Context): Plan {
         const stay: Loose[] = []
         const above: Loose[] = []
         const on = splitAnd(p.on).map((expr) => ({ expr, from: 'on' as const }))
-        if (p.type === 'inner') {
+        if (p.type === 'full') {
+          // Both sides are kept whole, so nothing can move past the join in either direction.
+          above.push(...loose)
+          stay.push(...on)
+        } else if (p.type === 'inner') {
           for (const l of [...on, ...loose]) {
             const tables = tablesOf(l.expr)
             if (within(tables, left)) goLeft.push(l)
@@ -264,26 +294,65 @@ function pushFilters(plan: Plan, ctx: Context): Plan {
         } else {
           // LEFT JOIN: WHERE conditions may only move to the side that is kept whole,
           // and ON conditions may only move to the side that can go missing.
+          // An anti join works the same way. A semi join may also filter its left side by its own condition.
           for (const l of loose) (within(tablesOf(l.expr), left) ? goLeft : above).push(l)
-          for (const l of on) (within(tablesOf(l.expr), right) ? goRight : stay).push(l)
+          for (const l of on) {
+            const tables = tablesOf(l.expr)
+            if (within(tables, right)) goRight.push(l)
+            else if (p.type === 'semi' && within(tables, left)) goLeft.push(l)
+            else stay.push(l)
+          }
         }
         return keepAbove(node({ ...p, left: push(p.left, goLeft), right: push(p.right, goRight), on: joinAnd(stay.map((l) => l.expr)) }), above)
       }
 
       case 'aggregate': {
-        // A condition on a GROUP BY column drops whole groups, so it can drop their rows up front instead.
-        const plain = new Set(p.keys.filter((k) => k.expr.kind === 'col').map((k) => k.id))
+        // A condition on what's grouped by drops whole groups, so it can drop their rows up front instead.
+        const keys = new Map(p.keys.map((k) => [k.id, k.expr]))
+        const known = new Set(keys.keys())
         const below: Loose[] = []
         const above: Loose[] = []
         for (const l of loose) {
           const columns = columnsOf(l.expr)
-          if (columns.size && within(columns, plain)) {
+          if (columns.size && within(columns, known)) {
             ctx.note(`\`${show(l.expr)}\` only looks at a GROUP BY column, so it runs before grouping.`)
-            below.push(l)
+            below.push({ ...l, expr: substitute(l.expr, keys) })
           } else above.push(l)
         }
         return keepAbove(node({ ...p, input: push(p.input, below) }), above)
       }
+
+      case 'project': {
+        // Rewrite each condition in terms of what the columns stand for, and carry on down.
+        const stands = new Map(p.items.map((i) => [i.id, i.expr]))
+        return node({ ...p, input: push(p.input, loose.map((l) => ({ ...l, expr: substitute(l.expr, stands) }))) })
+      }
+
+      case 'apply': {
+        // Only conditions that use the subquery's answer have to wait for it.
+        const waits = (l: Loose) => columnsOf(l.expr).has(p.id)
+        return keepAbove(node({ ...p, input: push(p.input, loose.filter((l) => !waits(l))), sub: push(p.sub, []) }), loose.filter(waits))
+      }
+
+      case 'window': {
+        // Dropping whole partitions is fine. Dropping rows inside one would change the ranks and totals of the others.
+        const plain = new Set(p.partition.flatMap((e) => (e.kind === 'col' ? [e.id] : [])))
+        const [below, above]: [Loose[], Loose[]] = [[], []]
+        for (const l of loose) (columnsOf(l.expr).size && within(columnsOf(l.expr), plain) ? below : above).push(l)
+        for (const l of below) ctx.note(`\`${show(l.expr)}\` keeps or drops whole partitions, so it runs before the window function.`)
+        return keepAbove(node({ ...p, input: push(p.input, below) }), above)
+      }
+
+      case 'append': case 'setOp': {
+        const into = (side: Plan) => {
+          const from = schema(side)
+          const stands = new Map(p.cols.map((id, i): [string, Expr] => [id, { kind: 'col', id: from[i], name: from[i], type: 'NULL' }]))
+          return push(side, loose.map((l) => ({ ...l, expr: substitute(l.expr, stands) })))
+        }
+        return node({ ...p, left: into(p.left), right: into(p.right) })
+      }
+
+      case 'distinct': case 'sort': return node({ ...p, input: push(p.input, loose) })
 
       default: return keepAbove(mapInputs(p, (c) => push(c, [])), loose)
     }
@@ -295,29 +364,39 @@ const named = (p: { table: string; alias: string }) => (p.table === p.alias ? p.
 
 // ── 4. indexes ─────────────────────────────────────────────────────
 
-/** The index scan that would answer part of this scan's filter with this column's index, if there is one. */
-function indexScanOn(scan: Scan, column: string): IndexScan | null {
+/** The index scans that would answer part of this scan's filter with this column's index. */
+function indexScansOn(scan: Scan, column: string): IndexScan[] {
+  const { table, alias, cols } = scan
+  const id = `${alias}.${column}`
+  const parts = splitAnd(scan.filter)
+  const make = (used: Expr[], how: Pick<IndexScan, 'lo' | 'hi' | 'points'>) =>
+    node({ op: 'indexScan', table, alias, cols, column, cond: joinAnd(used), reverse: false, filter: joinAnd(parts.filter((c) => !used.includes(c))), ...how })
+  const options: IndexScan[] = []
+
+  // =, <, <=, > and >= make one range
   let lo: Bound | undefined
   let hi: Bound | undefined
   const used: Expr[] = []
-  const rest: Expr[] = []
-  for (const part of splitAnd(scan.filter)) {
+  for (const part of parts) {
     const cmp = columnVsConstant(part)
-    const usable = cmp && cmp.col.id === `${scan.alias}.${column}` && cmp.op !== '<>'
-    const wantsLo = usable && (cmp.op === '=' || cmp.op[0] === '>')
-    const wantsHi = usable && (cmp.op === '=' || cmp.op[0] === '<')
-    if (!usable || (wantsLo && lo) || (wantsHi && hi)) {
-      rest.push(part)
-      continue
-    }
+    if (!cmp || cmp.col.id !== id || cmp.op === '<>') continue
+    const wantsLo = cmp.op === '=' || cmp.op[0] === '>'
+    const wantsHi = cmp.op === '=' || cmp.op[0] === '<'
+    if ((wantsLo && lo) || (wantsHi && hi)) continue
     const bound = { value: cmp.constant, open: cmp.op === '<' || cmp.op === '>' }
     if (wantsLo) lo = bound
     if (wantsHi) hi = bound
     used.push(part)
   }
-  if (!used.length) return null
-  const { table, alias, cols } = scan
-  return node({ op: 'indexScan', table, alias, cols, column, cond: joinAnd(used)!, lo, hi, filter: joinAnd(rest) })
+  if (used.length) options.push(make(used, { lo, hi }))
+
+  // IN makes a handful of separate lookups
+  for (const part of parts) {
+    if (part.kind === 'in' && !part.negated && part.arg.kind === 'col' && part.arg.id === id && !part.list.some((e) => columnsOf(e).size)) {
+      options.push(make([part], { points: part.list }))
+    }
+  }
+  return options
 }
 
 function useIndexes(plan: Plan, ctx: Context): Plan {
@@ -327,12 +406,12 @@ function useIndexes(plan: Plan, ctx: Context): Plan {
     let cost = ctx.est.total(p)
     for (const index of ctx.catalog.indexes) {
       if (index.table !== p.table) continue
-      const option = indexScanOn(p, index.column)
-      if (!option) continue
-      const price = ctx.est.total(option)
-      if (price < cost) [best, cost] = [option, price]
+      for (const option of indexScansOn(p, index.column)) {
+        const price = ctx.est.total(option)
+        if (price < cost) [best, cost] = [option, price]
+      }
     }
-    if (best.op === 'indexScan') ctx.note(`The index on ${p.table}.${best.column} finds \`${show(best.cond)}\` without reading the whole table.`)
+    if (best.op === 'indexScan') ctx.note(`The index on ${p.table}.${best.column} finds \`${show(best.cond!)}\` without reading the whole table.`)
     return best
   }
   return visit(plan)
@@ -363,7 +442,7 @@ function joinOptions(left: Plan, right: Plan, type: Join['type'], conditions: Ex
 
   const base = { op: 'join' as const, type, left, right, on }
   const options: Priced[] = [
-    { plan: node({ ...base, algo: 'nested', keys: [], residual: null }), work: rows.left * rows.right, skipsRight: false },
+    { plan: node({ ...base, algo: 'nested', keys: [], residual: null }), work: ctx.est.pairs(type, rows.left, rows.right, ctx.est.selectivity(on)), skipsRight: false },
   ]
   if (!ctx.enabled('algorithm')) return options
 
@@ -371,9 +450,10 @@ function joinOptions(left: Plan, right: Plan, type: Join['type'], conditions: Ex
     const residual = joinAnd(conditions.filter((c) => !equalities.some((e) => e.expr === c)))
     const candidates = equalities.reduce((n, k) => n * ctx.est.keySelectivity(k.left, k.right), rows.left * rows.right)
     const keys = equalities.map(({ left, right }) => ({ left, right }))
-    options.push({ plan: node({ ...base, algo: 'hash', keys, residual }), work: rows.left + rows.right + candidates, skipsRight: false })
+    options.push({ plan: node({ ...base, algo: 'hash', keys, residual }), work: rows.left + rows.right + ctx.est.hashCandidates(type, rows.left, candidates, !!residual), skipsRight: false })
   }
-  if (ctx.enabled('index') && (right.op === 'scan' || right.op === 'indexScan')) {
+  // A full join has to find the right rows nobody matched, and lookups never see those.
+  if (ctx.enabled('index') && type !== 'full' && (right.op === 'scan' || right.op === 'indexScan')) {
     for (const k of equalities) {
       if (k.right.kind !== 'col') continue
       const column = k.right.id.slice(right.alias.length + 1)
@@ -381,7 +461,7 @@ function joinOptions(left: Plan, right: Plan, type: Join['type'], conditions: Ex
       const filter = right.op === 'scan' ? right.filter : joinAnd([...splitAnd(right.cond), ...splitAnd(right.filter)])
       const lookup: Lookup = node({ op: 'lookup', table: right.table, alias: right.alias, cols: right.cols, column, key: k.left, filter })
       const residual = joinAnd(conditions.filter((c) => c !== k.expr))
-      const work = rows.left + ctx.est.indexJoinCost(rows.left, lookup).lookups
+      const work = rows.left + ctx.est.indexJoinCost(rows.left, lookup, type).lookups
       options.push({ plan: node({ ...base, algo: 'index', right: lookup, keys: [{ left: k.left, right: k.right }], residual }), work, skipsRight: true })
     }
   }
@@ -401,6 +481,10 @@ function pickAlgorithms(plan: Plan, ctx: Context): Plan {
     if (q.op !== 'join') return q
     const rows = { left: rowsOf(q.left, ctx), right: rowsOf(q.right, ctx) }
     const best = cheapest(joinOptions(q.left, q.right, q.type, splitAnd(q.on), rows, ctx), ctx.est.total(q.right)).plan
+    if (best.algo !== 'nested' && best.type !== 'inner' && best.type !== 'left' && best.type !== 'full') {
+      ctx.note(`\`${show(best.on!)}\` is checked with ${best.algo === 'hash' ? 'a hash table' : 'an index'} instead of by comparing every pair.`)
+      return best
+    }
     if (best.algo === 'hash') ctx.note(`Hash join on \`${best.keys.map((k) => `${show(k.left)} = ${show(k.right)}`).join(' AND ')}\`: build a table from one side, then look up each row of the other.`)
     if (best.algo === 'index') ctx.note(`Index join: for each row, look up \`${show(best.keys[0].right)}\` in its tree.`)
     return best
@@ -513,28 +597,99 @@ function searchOrders(leaves: Plan[], conditions: Expr[], ctx: Context): Plan {
   return best[all].plan
 }
 
-// ── 7. ORDER BY + LIMIT ────────────────────────────────────────────
+// ── 7. order from an index ─────────────────────────────────────────
 
-function sortWithLimit(plan: Plan, ctx: Context): Plan {
+/**
+ * Find the table a sort key comes from, following only operators that keep rows in order, and read it through
+ * the index on that column instead. Returns null if there's no such table or index.
+ * With `lookups`, joins on the way use an index where they can. When a LIMIT stops the reading early,
+ * a few lookups beat building a hash table of everything.
+ */
+function inOrder(plan: Plan, keys: SortKey[], lookups: boolean, ctx: Context): Plan | null {
+  const [{ expr: key, desc }, ...rest] = keys
+  if (key.kind !== 'col') return null
+  const visit = (p: Plan): Plan | null => {
+    switch (p.op) {
+      case 'scan': case 'indexScan': {
+        const column = key.id.slice(p.alias.length + 1)
+        const stats = ctx.catalog.tables.get(p.table)!.stats.get(column)
+        if (!schema(p).includes(key.id) || !stats || !ctx.catalog.findIndex(p.table, column)) return null
+        const { table, alias, cols } = p
+        const filter = joinAnd([...splitAnd(p.op === 'indexScan' ? p.cond : null), ...splitAnd(p.filter)])
+        const bounded = indexScansOn({ op: 'scan', uid: 0, table, alias, cols, filter }, column)[0]
+        // NULLs aren't in the tree, so reading all of it would lose them. A condition on the column has ruled them out already.
+        if (!bounded && stats.nullFraction > 0) return null
+        // More sort keys only matter where the first one ties. In a column of unique values, nothing does.
+        if (rest.length && (stats.distinct < ctx.catalog.tables.get(table)!.rows.length || plan !== p)) return null
+        return bounded ? { ...bounded, reverse: desc } : node({ op: 'indexScan', table, alias, cols, column, cond: null, reverse: desc, filter })
+      }
+      case 'join': {
+        // Each algorithm works through its left input in order. A full join adds leftovers at the end.
+        const left = p.type !== 'full' && visit(p.left)
+        if (!left) return null
+        const byIndex = lookups && p.algo !== 'index'
+          ? joinOptions(left, p.right, p.type, splitAnd(p.on), { left: rowsOf(left, ctx), right: rowsOf(p.right, ctx) }, ctx).find((o) => o.plan.algo === 'index')
+          : null
+        return byIndex?.plan ?? node({ ...p, left })
+      }
+      case 'apply': case 'filter': {
+        const input = visit(p.input)
+        return input && node({ ...p, input })
+      }
+      default: return null
+    }
+  }
+  return visit(plan)
+}
+
+function skipSorts(plan: Plan, ctx: Context): Plan {
   const visit = (p: Plan): Plan => {
-    if (p.op === 'limit' && p.input.op === 'sort') {
-      const { limit, offset, input } = p
-      const topN = node({ op: 'topN', input: input.input, keys: input.keys, limit, offset })
-      if (ctx.est.total(topN) > ctx.est.total(p)) return mapInputs(p, visit) // keeping nearly every row is no cheaper than sorting
-      ctx.note(`Only ${limit + offset} row${limit + offset === 1 ? '' : 's'} have to be kept in order, instead of sorting every row.`)
-      return mapInputs(topN, visit)
+    const sort: Sort | null = p.op === 'sort' ? p : p.op === 'limit' && p.input.op === 'sort' ? p.input : null
+    const options = sort ? [false, true].flatMap((lookups): Plan[] => {
+      const input = inOrder(sort.input, sort.keys, lookups, ctx)
+      return input ? [p.op === 'limit' ? node({ ...p, input }) : input] : []
+    }) : []
+    if (sort && options.length) {
+      const next = options.reduce((a, b) => (ctx.est.total(b) < ctx.est.total(a) ? b : a))
+      const heap = p.op === 'limit' && ctx.enabled('topN') ? topN(p, sort) : p
+      if (ctx.est.total(next) < Math.min(ctx.est.total(p), ctx.est.total(heap))) {
+        const { expr, desc } = sort.keys[0]
+        ctx.note(`The index on \`${show(expr)}\` is already in ${desc ? 'order, so reading it backwards gives' : 'order, so reading it from the start gives'} sorted rows.${p.op === 'limit' ? ` Reading stops after ${p.limit + p.offset}.` : ''}`)
+        return mapInputs(next, visit)
+      }
     }
     return mapInputs(p, visit)
   }
   return visit(plan)
 }
 
-// ── 8. columns ─────────────────────────────────────────────────────
+const topN = (p: Limit, sort: Sort) => node({ op: 'topN', input: sort.input, keys: sort.keys, limit: p.limit, offset: p.offset })
+
+// ── 8. ORDER BY + LIMIT ────────────────────────────────────────────
+
+function sortWithLimit(plan: Plan, ctx: Context): Plan {
+  const visit = (p: Plan): Plan => {
+    if (p.op === 'limit' && p.input.op === 'sort') {
+      const { limit, offset } = p
+      const heap = topN(p, p.input)
+      if (ctx.est.total(heap) > ctx.est.total(p)) return mapInputs(p, visit) // keeping nearly every row is no cheaper than sorting
+      ctx.note(`Only ${limit + offset} row${limit + offset === 1 ? '' : 's'} have to be kept in order, instead of sorting every row.`)
+      return mapInputs(heap, visit)
+    }
+    return mapInputs(p, visit)
+  }
+  return visit(plan)
+}
+
+// ── 9. columns ─────────────────────────────────────────────────────
 
 function pruneColumns(plan: Plan, ctx: Context): Plan {
   const columns = (...exprs: (Expr | null)[]) => union(...exprs.map((e) => (e ? columnsOf(e) : new Set<string>())))
-  const visit = (p: Plan, needed: Set<string>): Plan => {
+  /** `needed` is what the operators above still use. Null means everything, in this exact order. */
+  const visit = (p: Plan, wanted: Set<string> | null): Plan => {
+    const needed = wanted ?? new Set(schema(p))
     switch (p.op) {
+      case 'single': return p
       case 'scan': case 'indexScan': case 'lookup': case 'empty': {
         const cols = p.cols.filter((c) => needed.has(c))
         if (cols.length === p.cols.length) return p
@@ -548,12 +703,28 @@ function pruneColumns(plan: Plan, ctx: Context): Plan {
         return node({ ...p, left: visit(p.left, down), right: visit(p.right, right) })
       }
       case 'filter': return node({ ...p, input: visit(p.input, union(needed, columns(p.pred))) })
-      case 'project': return node({ ...p, input: visit(p.input, columns(...p.items.map((i) => i.expr))) })
-      case 'aggregate': return node({ ...p, input: visit(p.input, columns(...p.keys.map((k) => k.expr), ...p.aggs.map((a) => a.arg))) })
+      case 'project': {
+        const items = p.items.filter((i) => needed.has(i.id))
+        return node({ ...p, items, input: visit(p.input, columns(...items.map((i) => i.expr))) })
+      }
+      case 'aggregate': {
+        const aggs = p.aggs.filter((a) => needed.has(a.id))
+        return node({ ...p, aggs, input: visit(p.input, columns(...p.keys.map((k) => k.expr), ...aggs.map((a) => a.arg))) })
+      }
+      case 'window': {
+        const fns = p.fns.filter((f) => needed.has(f.id))
+        if (!fns.length) return ctx.note(`Nothing uses \`${p.fns[0].text}\`, so it's never worked out.`), visit(p.input, wanted)
+        return node({ ...p, fns, input: visit(p.input, union(needed, columns(...p.partition, ...p.order.map((k) => k.expr), ...fns.flatMap((f) => f.args)))) })
+      }
+      case 'apply': {
+        if (!needed.has(p.id)) return ctx.note(`Nothing uses \`${p.text}\`, so it never runs.`), visit(p.input, wanted)
+        return node({ ...p, input: visit(p.input, union(needed, columns(p.arg, ...p.outer.map((o) => o.expr)))), sub: visit(p.sub, p.mode === 'exists' ? new Set() : null) })
+      }
+      case 'append': case 'setOp': return node({ ...p, left: visit(p.left, null), right: visit(p.right, null) })
       case 'sort': case 'topN': return node({ ...p, input: visit(p.input, union(needed, columns(...p.keys.map((k) => k.expr)))) })
-      case 'distinct': return node({ ...p, input: visit(p.input, new Set(schema(p.input))) })
+      case 'distinct': return node({ ...p, input: visit(p.input, null) })
       case 'limit': return node({ ...p, input: visit(p.input, needed) })
     }
   }
-  return visit(plan, new Set(schema(plan)))
+  return visit(plan, null)
 }

@@ -93,7 +93,7 @@ function conditionsOf(plan: Plan): Expr[] {
 }
 
 /**
- * "What if there were an index on…?" Every column the query filters or joins on gets a trial index,
+ * "What if there were an index on…?" Every column the query filters, joins or sorts on gets a trial index,
  * and the query is planned and run again. Only indexes that cut the measured work by 10% or more are reported.
  */
 function adviseIndexes(sql: string, catalog: Catalog, current: TracedStep, disabled: ReadonlySet<RuleId> | undefined, budget: number): IndexAdvice[] {
@@ -112,7 +112,9 @@ function adviseIndexes(sql: string, catalog: Catalog, current: TracedStep, disab
     const cmp = columnVsConstant(c)
     if (cmp && cmp.op !== '<>') consider(cmp.col)
     else if (c.kind === 'bin' && c.op === '=') [c.left, c.right].forEach(consider)
+    else if (c.kind === 'in' && !c.negated) consider(c.arg)
   }
+  for (const p of walk(plan)) if (p.op === 'sort') consider(p.keys[0].expr)
   const advice: IndexAdvice[] = []
   for (const candidate of candidates.values()) {
     const trial = catalog.withIndexes([...catalog.indexes, candidate])

@@ -1,3 +1,5 @@
+import type { Plan } from './plan.ts'
+
 export type Value = number | string | null
 export type Row = readonly Value[]
 
@@ -21,19 +23,50 @@ export type Expr =
   | { kind: 'func'; name: string; args: Expr[]; type: ColType; pos?: number }
   | { kind: 'cast'; arg: Expr; type: ColType }
   | { kind: 'agg'; fn: AggFn; arg: Expr | null; distinct: boolean; type: ColType; pos?: number }
+  | { kind: 'win'; fn: string; args: Expr[]; partition: Expr[]; order: OrderItem[]; frame: Frame | null; type: ColType; pos?: number }
+  /** A column of the query around this subquery. It's fixed for as long as the subquery runs once. */
+  | { kind: 'outer'; id: string; name: string; type: ColType }
+  | Subquery
+
+export interface Subquery {
+  kind: 'sub'
+  /** (SELECT …) as a value, EXISTS (SELECT …), or arg IN (SELECT …) */
+  mode: 'scalar' | 'exists' | 'in'
+  arg: Expr | null
+  query: Query
+  /** The SQL it was written as, for showing in plans. */
+  text: string
+  type: ColType
+  pos?: number
+  /** Filled in by the binder. */
+  bound?: { id: string; plan: Plan; outer: { id: string; expr: Expr }[] }
+}
+
+export interface FrameEdge {
+  kind: 'unbounded' | 'preceding' | 'current' | 'following'
+  offset: number
+}
+/** The rows around the current one that a window function looks at. */
+export interface Frame {
+  unit: 'rows' | 'range'
+  start: FrameEdge
+  end: FrameEdge
+}
 
 export type SelectItem =
   | { kind: 'star'; table?: string; pos: number }
   | { kind: 'expr'; expr: Expr; alias?: string }
 
 export interface TableRef {
-  table: string
+  /** A table or WITH name, or null for a subquery in FROM. */
+  table: string | null
+  query: Query | null
   alias: string
   pos: number
 }
 
 export interface JoinClause {
-  type: 'inner' | 'left'
+  type: 'inner' | 'left' | 'right' | 'full'
   ref: TableRef
   on: Expr | null
 }
@@ -44,13 +77,37 @@ export interface OrderItem {
 }
 
 export interface Select {
+  kind: 'select'
   distinct: boolean
   items: SelectItem[]
-  from: TableRef
+  from: TableRef | null
   joins: JoinClause[]
   where: Expr | null
   groupBy: Expr[]
   having: Expr | null
+}
+
+export type SetOperator = 'UNION' | 'UNION ALL' | 'INTERSECT' | 'EXCEPT'
+
+export interface Compound {
+  kind: 'compound'
+  op: SetOperator
+  left: Compound | Select
+  right: Select
+  pos: number
+}
+
+export interface CommonTable {
+  name: string
+  columns: string[] | null
+  query: Query
+  pos: number
+}
+
+/** A whole query: one SELECT, or several combined, with the ORDER BY and LIMIT that apply to the result. */
+export interface Query {
+  with: CommonTable[]
+  body: Compound | Select
   orderBy: OrderItem[]
   limit: number | null
   offset: number

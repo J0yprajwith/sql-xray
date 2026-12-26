@@ -1,12 +1,12 @@
 import { SqlError } from './ast.ts'
-import type { AggFn, BinOp, ColType, Expr, JoinClause, OrderItem, Select, SelectItem, TableRef } from './ast.ts'
+import type { AggFn, BinOp, ColType, CommonTable, Compound, Expr, Frame, FrameEdge, JoinClause, OrderItem, Query, Select, SelectItem, SetOperator, Subquery, TableRef } from './ast.ts'
 import { tokenize } from './lexer.ts'
 import type { Token } from './lexer.ts'
 
 /** Words that can't be used as a bare alias, because they start the next clause. */
 const RESERVED = new Set(
   `select from where group having order limit offset join inner left right full cross outer on as and or not in is null
-   like between case when then else end distinct by asc desc union intersect except using natural`.split(/\s+/),
+   like between case when then else end distinct by asc desc union intersect except using natural with exists`.split(/\s+/),
 )
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'])
 const CAST_TYPES: Record<string, ColType> = {
@@ -21,17 +21,22 @@ const PRECEDENCE: Record<string, number> = {
   '+': 6, '-': 6, '*': 7, '/': 7, '%': 7, '||': 8,
 }
 
+/** Functions that mean nothing without OVER. */
+const WINDOW_ONLY = new Set(['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE'])
+
 const UNTYPED: ColType = 'NULL' // the binder fills in the real type
 
-export function parse(sql: string): Select {
-  return new Parser(tokenize(sql)).statement()
+export function parse(sql: string): Query {
+  return new Parser(sql).statement()
 }
 
 class Parser {
+  sql: string
   tokens: Token[]
   i = 0
-  constructor(tokens: Token[]) {
-    this.tokens = tokens
+  constructor(sql: string) {
+    this.sql = sql
+    this.tokens = tokenize(sql)
   }
 
   // ── token helpers ────────────────────────────────────────────────
@@ -75,46 +80,86 @@ class Parser {
   }
 
   // ── statement ────────────────────────────────────────────────────
-  statement(): Select {
+  statement(): Query {
     if (this.cur.type === 'end') throw new SqlError('Write a SELECT query to get started.', 0)
-    if (!this.isWord('SELECT')) throw new SqlError(`Only SELECT queries are supported, and this one starts with "${this.cur.text}".`, this.cur.pos)
-    this.i++
+    if (!this.startsQuery()) throw new SqlError(`Only SELECT queries are supported, and this one starts with "${this.cur.text}".`, this.cur.pos)
+    const query = this.query()
+    this.takeOp(';')
+    const extra = this.tokens[this.i]
+    if (extra.type !== 'end') this.fail('the end of the query')
+    return query
+  }
+
+  startsQuery() {
+    return this.isWord('SELECT') || this.isWord('WITH')
+  }
+
+  query(): Query {
+    const tables: CommonTable[] = []
+    if (this.takeWord('WITH')) {
+      if (this.isWord('RECURSIVE')) throw new SqlError("WITH RECURSIVE isn't supported.", this.cur.pos)
+      do {
+        const name = this.name('a name for this table')
+        let columns: string[] | null = null
+        if (this.takeOp('(')) {
+          columns = []
+          do columns.push(this.name('a column name').text)
+          while (this.takeOp(','))
+          this.expectOp(')')
+        }
+        this.expectWord('AS')
+        this.expectOp('(', '"(" and a SELECT')
+        const query = this.query()
+        this.expectOp(')', '")" to close this subquery')
+        tables.push({ name: name.text.toLowerCase(), columns, query, pos: name.pos })
+      } while (this.takeOp(','))
+    }
+
+    let body: Compound | Select = this.select()
+    for (;;) {
+      const { pos } = this.cur
+      let op: SetOperator
+      if (this.takeWord('UNION')) op = this.takeWord('ALL') ? 'UNION ALL' : 'UNION'
+      else if (this.takeWord('INTERSECT')) op = 'INTERSECT'
+      else if (this.takeWord('EXCEPT')) op = 'EXCEPT'
+      else break
+      body = { kind: 'compound', op, left: body, right: this.select(), pos }
+    }
+
+    const orderBy = this.takeWord('ORDER') ? this.orderBy() : []
+    let limit: number | null = null
+    let offset = 0
+    if (this.takeWord('LIMIT')) {
+      limit = this.wholeNumber('LIMIT')
+      if (this.takeWord('OFFSET')) offset = this.wholeNumber('OFFSET')
+    }
+    if (this.isWord('UNION') || this.isWord('INTERSECT') || this.isWord('EXCEPT')) {
+      throw new SqlError(`ORDER BY and LIMIT go at the very end, after the last SELECT that ${this.cur.text.toUpperCase()} combines.`, this.cur.pos)
+    }
+    return { with: tables, body, orderBy, limit, offset }
+  }
+
+  orderBy(): OrderItem[] {
+    this.expectWord('BY')
+    const items: OrderItem[] = []
+    do {
+      const expr = this.expr()
+      const desc = this.takeWord('DESC')
+      if (!desc) this.takeWord('ASC')
+      items.push({ expr, desc })
+    } while (this.takeOp(','))
+    return items
+  }
+
+  select(): Select {
+    this.expectWord('SELECT')
     const distinct = this.takeWord('DISTINCT')
     const items: SelectItem[] = []
     do items.push(this.selectItem())
     while (this.takeOp(','))
 
-    this.expectWord('FROM')
-    const from = this.tableRef()
-    const joins: JoinClause[] = []
-    for (;;) {
-      if (this.takeOp(',')) {
-        joins.push({ type: 'inner', ref: this.tableRef(), on: null })
-        continue
-      }
-      let type: JoinClause['type'] = 'inner'
-      let needsOn = true
-      if (this.isWord('RIGHT') || this.isWord('FULL') || this.isWord('NATURAL')) {
-        throw new SqlError(`${this.cur.text.toUpperCase()} JOIN isn't supported. Use JOIN or LEFT JOIN.`, this.cur.pos)
-      } else if (this.takeWord('LEFT')) {
-        this.takeWord('OUTER')
-        type = 'left'
-        this.expectWord('JOIN')
-      } else if (this.takeWord('INNER')) {
-        this.expectWord('JOIN')
-      } else if (this.takeWord('CROSS')) {
-        this.expectWord('JOIN')
-        needsOn = false
-      } else if (!this.takeWord('JOIN')) break
-      const ref = this.tableRef()
-      let on: Expr | null = null
-      if (needsOn) {
-        if (!this.takeWord('ON')) this.fail(`ON, to say how ${ref.table} joins`)
-        on = this.expr()
-      }
-      joins.push({ type, ref, on })
-    }
-
+    const from = this.takeWord('FROM') ? this.tableRef() : null
+    const joins = from ? this.joins() : []
     const where = this.takeWord('WHERE') ? this.expr() : null
     const groupBy: Expr[] = []
     if (this.takeWord('GROUP')) {
@@ -123,29 +168,38 @@ class Parser {
       while (this.takeOp(','))
     }
     const having = this.takeWord('HAVING') ? this.expr() : null
-    const orderBy: OrderItem[] = []
-    if (this.takeWord('ORDER')) {
-      this.expectWord('BY')
-      do {
-        const expr = this.expr()
-        const desc = this.takeWord('DESC')
-        if (!desc) this.takeWord('ASC')
-        orderBy.push({ expr, desc })
-      } while (this.takeOp(','))
+    return { kind: 'select', distinct, items, from, joins, where, groupBy, having }
+  }
+
+  joins(): JoinClause[] {
+    const joins: JoinClause[] = []
+    for (;;) {
+      if (this.takeOp(',')) {
+        joins.push({ type: 'inner', ref: this.tableRef(), on: null })
+        continue
+      }
+      let type: JoinClause['type'] = 'inner'
+      let needsOn = true
+      if (this.isWord('NATURAL')) throw new SqlError("NATURAL JOIN isn't supported. Use JOIN and say which columns match with ON.", this.cur.pos)
+      const side = (['LEFT', 'RIGHT', 'FULL'] as const).find((word) => this.takeWord(word))
+      if (side) {
+        type = side.toLowerCase() as JoinClause['type']
+        this.takeWord('OUTER')
+        this.expectWord('JOIN')
+      } else if (this.takeWord('INNER')) {
+        this.expectWord('JOIN')
+      } else if (this.takeWord('CROSS')) {
+        this.expectWord('JOIN')
+        needsOn = false
+      } else if (!this.takeWord('JOIN')) return joins
+      const ref = this.tableRef()
+      let on: Expr | null = null
+      if (needsOn) {
+        if (!this.takeWord('ON')) this.fail(`ON, to say how ${ref.alias} joins`)
+        on = this.expr()
+      }
+      joins.push({ type, ref, on })
     }
-    let limit: number | null = null
-    let offset = 0
-    if (this.takeWord('LIMIT')) {
-      limit = this.wholeNumber('LIMIT')
-      if (this.takeWord('OFFSET')) offset = this.wholeNumber('OFFSET')
-    }
-    this.takeOp(';')
-    if (this.isWord('UNION') || this.isWord('INTERSECT') || this.isWord('EXCEPT')) {
-      throw new SqlError(`${this.cur.text.toUpperCase()} isn't supported yet. Run one SELECT at a time.`, this.cur.pos)
-    }
-    const extra = this.tokens[this.i]
-    if (extra.type !== 'end') this.fail('the end of the query')
-    return { distinct, items, from, joins, where, groupBy, having, orderBy, limit, offset }
   }
 
   wholeNumber(what: string) {
@@ -177,10 +231,18 @@ class Parser {
   }
 
   tableRef(): TableRef {
-    if (this.isOp('(')) throw new SqlError("Subqueries aren't supported yet. Name a table here.", this.cur.pos)
+    const { pos } = this.cur
+    if (this.takeOp('(')) {
+      if (!this.startsQuery()) this.fail('a SELECT inside these brackets')
+      const query = this.query()
+      this.expectOp(')', '")" to close this subquery')
+      const alias = this.alias()
+      if (!alias) this.fail('a name for this subquery, such as AS t')
+      return { table: null, query, alias: alias.toLowerCase(), pos }
+    }
     const t = this.name('a table name')
     const alias = this.alias()
-    return { table: t.text.toLowerCase(), alias: (alias ?? t.text).toLowerCase(), pos: t.pos }
+    return { table: t.text.toLowerCase(), query: null, alias: (alias ?? t.text).toLowerCase(), pos }
   }
 
   // ── expressions: precedence climbing ─────────────────────────────
@@ -201,7 +263,11 @@ class Parser {
         const negated = this.takeWord('NOT')
         if (this.takeWord('IN')) {
           this.expectOp('(', '"(" and a list of values')
-          if (this.isWord('SELECT')) throw new SqlError("Subqueries aren't supported yet. List the values instead.", this.cur.pos)
+          if (this.startsQuery()) {
+            const inside = this.subquery('in', left, t.pos)
+            left = negated ? { kind: 'not', arg: inside, type: UNTYPED } : inside
+            continue
+          }
           const list: Expr[] = []
           do list.push(this.expr())
           while (this.takeOp(','))
@@ -233,8 +299,13 @@ class Parser {
     if (this.takeWord('NOT')) return { kind: 'not', arg: this.expr(3), type: UNTYPED }
     if (this.takeOp('-')) return { kind: 'neg', arg: this.expr(8), type: UNTYPED }
     if (this.takeOp('+')) return this.expr(8)
+    if (this.takeWord('EXISTS')) {
+      this.expectOp('(', '"(" and a SELECT')
+      if (!this.startsQuery()) this.fail('a SELECT after EXISTS')
+      return this.subquery('exists', null, t.pos)
+    }
     if (this.takeOp('(')) {
-      if (this.isWord('SELECT')) throw new SqlError("Subqueries aren't supported yet.", this.cur.pos)
+      if (this.startsQuery()) return this.subquery('scalar', null, t.pos)
       const inner = this.expr()
       this.expectOp(')', '")" to close this bracket')
       return inner
@@ -262,8 +333,70 @@ class Parser {
     return { kind: 'col', id: '', name: first.text.toLowerCase(), type: UNTYPED, pos: first.pos }
   }
 
+  /** The opening bracket has been read already. */
+  subquery(mode: Subquery['mode'], arg: Expr | null, pos: number): Subquery {
+    const start = this.cur.pos
+    const query = this.query()
+    const text = this.sql.slice(start, this.cur.pos).replace(/\s+/g, ' ').trim()
+    this.expectOp(')', '")" to close this subquery')
+    return { kind: 'sub', mode, arg, query, text: `(${text})`, type: UNTYPED, pos }
+  }
+
   call(name: Token): Expr {
     const fn = name.text.toUpperCase()
+    const e = this.plainCall(name, fn)
+    if (!this.isWord('OVER')) {
+      if (WINDOW_ONLY.has(fn)) throw new SqlError(`${fn} needs a window. Write ${fn}(…) OVER (ORDER BY …).`, name.pos)
+      return e
+    }
+    this.i++
+    if (e.kind === 'agg' && e.distinct) throw new SqlError("DISTINCT isn't supported inside a window function.", name.pos)
+    const args = e.kind === 'agg' ? (e.arg ? [e.arg] : []) : e.kind === 'func' ? e.args : []
+    return this.window(fn, args, name.pos)
+  }
+
+  window(fn: string, args: Expr[], pos: number): Expr {
+    this.expectOp('(', '"(" after OVER')
+    const partition: Expr[] = []
+    if (this.takeWord('PARTITION')) {
+      this.expectWord('BY')
+      do partition.push(this.expr())
+      while (this.takeOp(','))
+    }
+    const order = this.takeWord('ORDER') ? this.orderBy() : []
+    let frame: Frame | null = null
+    const unit = this.takeWord('ROWS') ? 'rows' : this.takeWord('RANGE') ? 'range' : null
+    if (unit) {
+      const at = this.cur.pos
+      let start: FrameEdge
+      let end: FrameEdge = { kind: 'current', offset: 0 }
+      if (this.takeWord('BETWEEN')) {
+        start = this.frameEdge()
+        this.expectWord('AND')
+        end = this.frameEdge()
+      } else start = this.frameEdge()
+      const numbered = [start, end].some((e) => e.kind === 'preceding' || e.kind === 'following')
+      if (unit === 'range' && numbered) throw new SqlError('RANGE only works with UNBOUNDED and CURRENT ROW here. To count rows, use ROWS.', at)
+      if (start.offset > end.offset) throw new SqlError('This window frame starts after it ends.', at)
+      frame = { unit, start, end }
+    }
+    this.expectOp(')', '")" to close the window')
+    return { kind: 'win', fn, args, partition, order, frame, type: UNTYPED, pos }
+  }
+
+  frameEdge(): FrameEdge {
+    if (this.takeWord('CURRENT')) {
+      this.expectWord('ROW')
+      return { kind: 'current', offset: 0 }
+    }
+    const unbounded = this.takeWord('UNBOUNDED')
+    const offset = unbounded ? Infinity : this.wholeNumber('ROWS, UNBOUNDED or CURRENT ROW')
+    if (this.takeWord('PRECEDING')) return { kind: unbounded ? 'unbounded' : 'preceding', offset: -offset }
+    if (this.takeWord('FOLLOWING')) return { kind: unbounded ? 'unbounded' : 'following', offset }
+    return this.fail('PRECEDING or FOLLOWING')
+  }
+
+  plainCall(name: Token, fn: string): Expr {
     if (AGGREGATES.has(fn)) {
       if (this.takeOp('*')) {
         if (fn !== 'COUNT') throw new SqlError(`${fn}(*) isn't valid. Name a column inside ${fn}().`, name.pos)
@@ -281,6 +414,12 @@ class Parser {
       while (this.takeOp(','))
     }
     this.expectOp(')')
+    // Two shorthands, spelled out here so nothing later has to know about them.
+    if (fn === 'IFNULL' && args.length === 2) return { kind: 'func', name: 'COALESCE', args, type: UNTYPED, pos: name.pos }
+    if (fn === 'NULLIF' && args.length === 2) {
+      const when: Expr = { kind: 'bin', op: '=', left: args[0], right: args[1], type: UNTYPED, pos: name.pos }
+      return { kind: 'case', whens: [{ when, then: { kind: 'lit', value: null, type: 'NULL' } }], otherwise: args[0], type: UNTYPED }
+    }
     return { kind: 'func', name: fn, args, type: UNTYPED, pos: name.pos }
   }
 

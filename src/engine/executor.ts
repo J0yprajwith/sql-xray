@@ -1,9 +1,11 @@
+import { AggState } from './aggregate.ts'
 import type { Expr, Row, Value } from './ast.ts'
 import type { Catalog, Table } from './catalog.ts'
 import { compile } from './expr.ts'
-import type { Compiled } from './expr.ts'
+import type { Compiled, Params } from './expr.ts'
 import { inputs, schema } from './plan.ts'
-import type { AggSpec, Join, Lookup, Plan, SortKey } from './plan.ts'
+import type { Apply, Join, Lookup, Plan, SortKey } from './plan.ts'
+import { computeWindows } from './window.ts'
 
 /** What one operator did while the query ran. */
 export interface NodeStats {
@@ -34,6 +36,8 @@ export class BudgetError extends Error {
 
 /** Gets one row. Returns false when no more rows are wanted. Rows are never changed after this call. */
 type Sink = (row: Row) => boolean
+type Work = (n: number) => void
+type Compile = (e: Expr, slots: Map<string, number>) => Compiled
 
 /**
  * Push-based execution: each operator calls the next one with every row it produces, and a `false`
@@ -43,10 +47,12 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
   const stats = new Map<number, NodeStats>()
   const totals = { work: 0 }
   const rows: Row[] = []
+  const params: Params = new Map()
+  const code: Compile = (e, slots) => compile(e, slots, params)
 
-  /** Counts work for one node and stops a query that has run too long. */
-  const meter = (uid: number) => {
-    const own: NodeStats = { rows: 0, work: 0 }
+  /** Counts work for one node and stops a query that has run too long. A node inside a subquery adds up all its runs. */
+  const meter = (uid: number): Work => {
+    const own = stats.get(uid) ?? { rows: 0, work: 0 }
     stats.set(uid, own)
     return (n: number) => {
       own.work += n
@@ -65,9 +71,10 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
 
     switch (p.op) {
       case 'empty': return
+      case 'single': return void emit([])
 
       case 'scan': {
-        const read = reader(p, tableOf(catalog, p.table))
+        const read = reader(p, tableOf(catalog, p.table), code)
         for (const row of read.rows) {
           work(1)
           if (read.matches(row) && !emit(read.project(row))) return
@@ -76,25 +83,32 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       }
 
       case 'indexScan': {
-        const read = reader(p, tableOf(catalog, p.table))
+        const read = reader(p, tableOf(catalog, p.table), code)
         const tree = catalog.findIndex(p.table, p.column)!.tree
-        const bound = (b: typeof p.lo) => (b ? compile(b.value, new Map())([]) : undefined)
-        const lo = bound(p.lo)
-        const hi = bound(p.hi)
-        if (lo === null || hi === null) return // nothing compares equal to NULL
-        const depth = tree.scan({ lo, hi, loOpen: p.lo?.open, hiOpen: p.hi?.open }, (id) => {
+        const constant = (e: Expr) => code(e, new Map())([])
+        let open = true
+        const visit = (id: number) => {
           work(1)
           const row = read.rows[id]
-          return read.matches(row) ? emit(read.project(row)) : true
-        })
-        work(depth)
+          return (open = read.matches(row) ? emit(read.project(row)) : true)
+        }
+        const scan = (p.reverse ? tree.scanBack : tree.scan).bind(tree)
+        if (p.points) {
+          const values = [...new Set(p.points.map(constant))].filter((v) => v !== null).sort((a, b) => compareValues(a, b) * (p.reverse ? -1 : 1))
+          for (const v of values) if (open) work(scan({ lo: v, hi: v }, visit))
+          return
+        }
+        const lo = p.lo && constant(p.lo.value)
+        const hi = p.hi && constant(p.hi.value)
+        if (lo === null || hi === null) return // nothing compares equal to NULL
+        work(scan({ lo, hi, loOpen: p.lo?.open, hiOpen: p.hi?.open }, visit))
         return
       }
 
       case 'lookup': throw new Error('A lookup only runs inside an index join')
 
       case 'filter': {
-        const pred = compile(p.pred, slotsOf(p.input))
+        const pred = code(p.pred, slotsOf(p.input))
         return run(p.input, (row) => {
           work(1)
           return pred(row) ? emit(row) : true
@@ -103,8 +117,56 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
 
       case 'project': {
         const slots = slotsOf(p.input)
-        const items = p.items.map((i) => compile(i.expr, slots))
+        const items = p.items.map((i) => code(i.expr, slots))
         return run(p.input, (row) => emit(items.map((f) => f(row))))
+      }
+
+      case 'apply': return apply(p, emit, work)
+
+      case 'append': {
+        let open = true
+        run(p.left, (row) => (open = emit(row)))
+        if (open) run(p.right, emit)
+        return
+      }
+
+      case 'setOp': {
+        const other = new Set<Value>()
+        run(p.right, (row) => (work(1), other.add(hashKey(row)), true))
+        const seen = new Set<Value>()
+        const wanted = p.type === 'intersect'
+        return run(p.left, (row) => {
+          work(1)
+          const hash = hashKey(row)
+          if (other.has(hash) !== wanted || seen.has(hash)) return true
+          seen.add(hash)
+          return emit(row)
+        })
+      }
+
+      case 'window': {
+        const slots = slotsOf(p.input)
+        const partition = sorter(p.partition.map((expr) => ({ expr, desc: false })), slots, code)
+        const order = sorter(p.order, slots, code)
+        const windows = p.fns.map((spec) => ({ spec, args: spec.args.map((a) => code(a, slots)) }))
+        const all: { group: Sortable; place: Sortable }[] = []
+        run(p.input, (row) => {
+          work(1)
+          all.push({ group: partition.decorate(row, 0), place: order.decorate(row, 0) })
+          return true
+        })
+        let comparisons = 0
+        const sorted = mergeSort(all, (a, b) => (comparisons++, partition.compare(a.group, b.group) || order.compare(a.place, b.place)))
+        work(comparisons)
+        for (let start = 0; start < sorted.length; ) {
+          let end = start + 1
+          while (end < sorted.length && partition.compare(sorted[start].group, sorted[end].group) === 0) end++
+          const group = sorted.slice(start, end)
+          const values = computeWindows(group.map((s) => s.place.row), (i) => order.compare(group[i - 1].place, group[i].place) === 0, windows, work)
+          for (let i = 0; i < group.length; i++) if (!emit([...group[i].place.row, ...values.map((v) => v[i])])) return
+          start = end
+        }
+        return
       }
 
       case 'join':
@@ -114,10 +176,10 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
 
       case 'aggregate': {
         const slots = slotsOf(p.input)
-        const keys = p.keys.map((k) => compile(k.expr, slots))
-        const args = p.aggs.map((a) => (a.arg ? compile(a.arg, slots) : null))
+        const keys = p.keys.map((k) => code(k.expr, slots))
+        const args = p.aggs.map((a) => (a.arg ? code(a.arg, slots) : null))
         const groups = new Map<Value, { key: Value[]; states: AggState[] }>()
-        const start = () => p.aggs.map((a) => new AggState(a))
+        const start = () => p.aggs.map((a) => new AggState(a.fn, a.distinct))
         run(p.input, (row) => {
           work(1)
           const key = keys.map((f) => f(row))
@@ -145,7 +207,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       }
 
       case 'sort': {
-        const { decorate, compare } = sorter(p.keys, slotsOf(p.input))
+        const { decorate, compare } = sorter(p.keys, slotsOf(p.input), code)
         const all: Sortable[] = []
         run(p.input, (row) => (all.push(decorate(row, all.length)), true))
         let comparisons = 0
@@ -158,7 +220,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       case 'topN': {
         const keep = p.limit + p.offset
         if (!p.limit) return
-        const { decorate, compare } = sorter(p.keys, slotsOf(p.input))
+        const { decorate, compare } = sorter(p.keys, slotsOf(p.input), code)
         let seen = 0
         let comparisons = 0
         const heap = new WorstFirstHeap((a, b) => (comparisons++, compare(a, b)))
@@ -178,9 +240,10 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       case 'limit': {
         if (!p.limit) return
         let skipped = 0
+        let sent = 0
         return run(p.input, (row) => {
           if (skipped < p.offset) return skipped++, true
-          return emit(row) && own.rows < p.limit
+          return emit(row) && ++sent < p.limit
         })
       }
     }
@@ -192,32 +255,105 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     return out
   }
 
-  const nestedLoopJoin = (p: Join, emit: Sink, work: (n: number) => void) => {
+  /** Run a subquery for each row, or once if it doesn't depend on the row. */
+  const apply = (p: Apply, emit: Sink, work: Work) => {
+    const slots = slotsOf(p.input)
+    const outer = p.outer.map(({ id, expr }) => {
+      const box = { value: null as Value }
+      params.set(id, box)
+      return { box, read: code(expr, slots) }
+    })
+    const arg = p.arg ? code(p.arg, slots) : () => null
+
+    let answer = (v: Value): Value => {
+      let result: Value = p.mode === 'scalar' ? null : 0
+      run(p.sub, (row) => {
+        if (p.mode === 'scalar') return (result = row[0]), false
+        if (p.mode === 'exists') return (result = 1), false
+        work(1)
+        if (v === null || row[0] === null) return (result = null), v !== null // unknown so far, but a match would still settle it
+        if (row[0] !== v) return true
+        return (result = 1), false
+      })
+      return result
+    }
+    if (p.once && p.mode === 'in') {
+      let found: Set<Value> | null = null
+      answer = (v) => {
+        found ??= new Set(collect(p.sub).map((row) => (work(1), row[0])))
+        if (!found.size) return 0
+        return v === null ? null : found.has(v) ? 1 : found.has(null) ? null : 0
+      }
+    } else if (p.once) {
+      const ask = answer
+      let known: { value: Value } | null = null
+      answer = (v) => (known ??= { value: ask(v) }).value
+    }
+
+    run(p.input, (row) => {
+      work(1)
+      for (const { box, read } of outer) box.value = read(row)
+      return emit([...row, answer(arg(row))])
+    })
+  }
+
+  /**
+   * What the three join algorithms share: given a left row, `matched` is called for each partner, and says whether
+   * to look for more. `finish` is called when there are no more.
+   */
+  const joinOutput = (p: Join, emit: Sink) => {
+    const padding: Row = schema(p.right).map(() => null)
+    let any = false
+    return {
+      begin: () => void (any = false),
+      /** Returns [keep looking for partners, keep going at all]. */
+      matched: (left: Row, pair: () => Row): [boolean, boolean] => {
+        any = true
+        if (p.type === 'anti') return [false, true]
+        const open = emit(p.type === 'semi' ? left : pair())
+        return [open && p.type !== 'semi', open]
+      },
+      finish: (left: Row): boolean => {
+        if (any || p.type === 'inner' || p.type === 'semi') return true
+        return emit(p.type === 'anti' ? left : [...left, ...padding])
+      },
+    }
+  }
+
+  const nestedLoopJoin = (p: Join, emit: Sink, work: Work) => {
     const inner = collect(p.right)
     const width = schema(p.left).length
-    const padding: Row = schema(p.right).map(() => null)
-    const on = p.on && compile(p.on, slotsOf(p.left, p.right))
+    const on = p.on && code(p.on, slotsOf(p.left, p.right))
+    const used = p.type === 'full' ? new Set<Row>() : null
+    const out = joinOutput(p, emit)
     // One buffer is reused for every pair, so only the pairs that match cost an allocation.
-    const pair: Value[] = new Array(width + padding.length)
+    const pair: Value[] = new Array(width + schema(p.right).length)
+    let open = true
     run(p.left, (left) => {
+      out.begin()
       for (let i = 0; i < width; i++) pair[i] = left[i]
-      let matched = false
       for (const right of inner) {
         work(1)
         for (let i = 0; i < right.length; i++) pair[width + i] = right[i]
         if (on && !on(pair)) continue
-        matched = true
-        if (!emit(pair.slice())) return false
+        used?.add(right)
+        let more: boolean
+        ;[more, open] = out.matched(left, () => pair.slice())
+        if (!open) return false
+        if (!more) break
       }
-      return matched || p.type === 'inner' || emit([...left, ...padding])
+      return (open = out.finish(left))
     })
+    if (open && used) emitUnused(inner, used, width, emit)
   }
 
-  const hashJoin = (p: Join, emit: Sink, work: (n: number) => void) => {
-    const buildKeys = p.keys.map((k) => compile(k.right, slotsOf(p.right)))
-    const probeKeys = p.keys.map((k) => compile(k.left, slotsOf(p.left)))
-    const residual = p.residual && compile(p.residual, slotsOf(p.left, p.right))
-    const padding: Row = schema(p.right).map(() => null)
+  const hashJoin = (p: Join, emit: Sink, work: Work) => {
+    const buildKeys = p.keys.map((k) => code(k.right, slotsOf(p.right)))
+    const probeKeys = p.keys.map((k) => code(k.left, slotsOf(p.left)))
+    const residual = p.residual && code(p.residual, slotsOf(p.left, p.right))
+    const used = p.type === 'full' ? new Set<Row>() : null
+    const inner: Row[] = [] // every right row, but only a full join has to remember them
+    const out = joinOutput(p, emit)
     const keyOf = (fns: Compiled[], row: Row) => {
       const key = fns.map((f) => f(row))
       return key.includes(null) ? null : hashKey(key)
@@ -225,6 +361,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     const buckets = new Map<Value, Row[]>()
     run(p.right, (row) => {
       work(1)
+      if (used) inner.push(row)
       const key = keyOf(buildKeys, row)
       if (key === null) return true // NULL never equals anything
       const bucket = buckets.get(key)
@@ -232,35 +369,40 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       else buckets.set(key, [row])
       return true
     })
+    let open = true
     run(p.left, (left) => {
       work(1)
+      out.begin()
       const key = keyOf(probeKeys, left)
-      let matched = false
       for (const right of (key !== null && buckets.get(key)) || []) {
         work(1)
         const row = [...left, ...right]
         if (residual && !residual(row)) continue
-        matched = true
-        if (!emit(row)) return false
+        used?.add(right)
+        let more: boolean
+        ;[more, open] = out.matched(left, () => row)
+        if (!open) return false
+        if (!more) break
       }
-      return matched || p.type === 'inner' || emit([...left, ...padding])
+      return (open = out.finish(left))
     })
+    if (open && used) emitUnused(inner, used, schema(p.left).length, emit)
   }
 
-  const indexJoin = (p: Join, emit: Sink, work: (n: number) => void) => {
+  const indexJoin = (p: Join, emit: Sink, work: Work) => {
     const inner = p.right as Lookup
     const innerWork = meter(inner.uid)
     const innerStats = stats.get(inner.uid)!
-    const read = reader(inner, tableOf(catalog, inner.table))
+    const read = reader(inner, tableOf(catalog, inner.table), code)
     const tree = catalog.findIndex(inner.table, inner.column)!.tree
-    const keyOf = compile(inner.key, slotsOf(p.left))
-    const residual = p.residual && compile(p.residual, slotsOf(p.left, p.right))
-    const padding: Row = inner.cols.map(() => null)
+    const keyOf = code(inner.key, slotsOf(p.left))
+    const residual = p.residual && code(p.residual, slotsOf(p.left, p.right))
+    const out = joinOutput(p, emit)
     run(p.left, (left) => {
       work(1)
+      out.begin()
       const key = keyOf(left)
-      let matched = false
-      let stopped = false
+      let open = true
       if (key !== null) {
         const depth = tree.scan({ lo: key, hi: key }, (id) => {
           innerWork(1)
@@ -269,14 +411,13 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
           innerStats.rows++
           const row = [...left, ...read.project(found)]
           if (residual && !residual(row)) return true
-          matched = true
-          stopped = !emit(row)
-          return !stopped
+          let more: boolean
+          ;[more, open] = out.matched(left, () => row)
+          return more
         })
         innerWork(depth)
       }
-      if (stopped) return false
-      return matched || p.type === 'inner' || emit([...left, ...padding])
+      return open && out.finish(left)
     })
   }
 
@@ -299,10 +440,16 @@ function slotsOf(...plans: Plan[]) {
   return new Map(plans.flatMap(schema).map((id, i) => [id, i]))
 }
 
+/** The last part of a FULL JOIN: right rows that never found a partner. */
+function emitUnused(inner: Row[], used: Set<Row>, width: number, emit: Sink) {
+  const padding: Row = new Array(width).fill(null)
+  for (const right of inner) if (!used.has(right) && !emit([...padding, ...right])) return
+}
+
 /** Filters and trims stored rows for a scan. */
-function reader(p: { alias: string; cols: string[]; filter: Expr | null }, table: Table) {
+function reader(p: { alias: string; cols: string[]; filter: Expr | null }, table: Table, code: Compile) {
   const slots = new Map(table.columns.map((c, i) => [`${p.alias}.${c.name}`, i]))
-  const pred = p.filter ? compile(p.filter, slots) : null
+  const pred = p.filter ? code(p.filter, slots) : null
   const picks = p.cols.map((id) => slots.get(id)!)
   const everything = picks.length === table.columns.length && picks.every((at, i) => at === i)
   return {
@@ -320,34 +467,6 @@ function hashKey(key: Row): Value {
   return out
 }
 
-class AggState {
-  spec: AggSpec
-  count = 0
-  value: Value = null
-  seen: Set<Value> | null
-  constructor(spec: AggSpec) {
-    this.spec = spec
-    this.seen = spec.distinct ? new Set() : null
-  }
-  add(v: Value) {
-    if (v === null) return // aggregates skip NULLs
-    if (this.seen) {
-      if (this.seen.has(v)) return
-      this.seen.add(v)
-    }
-    this.count++
-    const { fn } = this.spec
-    if (fn === 'SUM' || fn === 'AVG') this.value = ((this.value as number) ?? 0) + (v as number)
-    else if (fn === 'MIN' && (this.value === null || v < this.value)) this.value = v
-    else if (fn === 'MAX' && (this.value === null || v > this.value)) this.value = v
-  }
-  result(): Value {
-    if (this.spec.fn === 'COUNT') return this.count
-    if (this.spec.fn === 'AVG') return this.count ? (this.value as number) / this.count : null
-    return this.value
-  }
-}
-
 interface Sortable {
   keys: Value[]
   row: Row
@@ -355,8 +474,8 @@ interface Sortable {
   at: number
 }
 
-function sorter(keys: SortKey[], slots: Map<string, number>) {
-  const fns = keys.map((k) => compile(k.expr, slots))
+function sorter(keys: SortKey[], slots: Map<string, number>, code: Compile) {
+  const fns = keys.map((k) => code(k.expr, slots))
   const signs = keys.map((k) => (k.desc ? -1 : 1))
   return {
     decorate: (row: Row, at: number): Sortable => ({ keys: fns.map((f) => f(row)), row, at }),

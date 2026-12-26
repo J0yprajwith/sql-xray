@@ -7,6 +7,7 @@ interface Leaf {
   keys: Key[]
   rows: number[]
   next: Leaf | null
+  prev: Leaf | null
 }
 interface Inner {
   leaf: false
@@ -26,12 +27,12 @@ export interface Range {
 /**
  * A B+ tree from column value to row number.
  *
- * All entries live in the leaves, which are chained together, so a range scan is one walk down
- * the tree and then a stroll along the leaves. Duplicate keys are allowed. NULLs are never stored,
+ * All entries live in the leaves, which are chained together both ways, so a range scan is one walk
+ * down the tree and then a stroll along the leaves. Duplicate keys are allowed. NULLs are never stored,
  * because no comparison can match them.
  */
 export class BPlusTree {
-  root: Node = { leaf: true, keys: [], rows: [], next: null }
+  root: Node = { leaf: true, keys: [], rows: [], next: null, prev: null }
   size = 0
   height = 1
   order: number
@@ -58,7 +59,8 @@ export class BPlusTree {
       node.rows.splice(at, 0, row)
       if (node.keys.length <= this.order) return null
       const mid = node.keys.length >> 1
-      const right: Leaf = { leaf: true, keys: node.keys.splice(mid), rows: node.rows.splice(mid), next: node.next }
+      const right: Leaf = { leaf: true, keys: node.keys.splice(mid), rows: node.rows.splice(mid), next: node.next, prev: node }
+      if (node.next) node.next.prev = right
       node.next = right
       return { key: right.keys[0], right }
     }
@@ -97,6 +99,29 @@ export class BPlusTree {
       }
       leaf = leaf.next
       i = 0
+    }
+    return depth
+  }
+
+  /** The same range, from the largest key down. */
+  scanBack(range: Range, visit: (row: number, key: Key) => boolean): number {
+    let node = this.root
+    let depth = 1
+    while (!node.leaf) {
+      node = node.children[range.hi === undefined ? node.children.length - 1 : upperBound(node.keys, range.hi)]
+      depth++
+    }
+    let leaf: Leaf | null = node
+    let i = (range.hi === undefined ? leaf.keys.length : range.hiOpen ? lowerBound(leaf.keys, range.hi) : upperBound(leaf.keys, range.hi)) - 1
+    while (leaf) {
+      for (; i >= 0; i--) {
+        const key = leaf.keys[i]
+        if (range.hiOpen && key === range.hi) continue
+        if (range.lo !== undefined && (range.loOpen ? key <= range.lo : key < range.lo)) return depth
+        if (!visit(leaf.rows[i], key)) return depth
+      }
+      leaf = leaf.prev
+      i = leaf ? leaf.keys.length - 1 : -1
     }
     return depth
   }

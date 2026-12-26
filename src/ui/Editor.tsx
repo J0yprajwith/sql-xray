@@ -4,7 +4,8 @@ import type { EngineError } from './useEngine.ts'
 
 const KEYWORDS = new Set(
   `select distinct from join inner left outer cross on where group by having order asc desc limit offset as and or not in is null
-   like between case when then else end true false cast`.split(/\s+/),
+   like between case when then else end true false cast with union all intersect except exists right full
+   over partition rows range unbounded preceding following current row`.split(/\s+/),
 )
 
 interface Piece {

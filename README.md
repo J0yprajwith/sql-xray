@@ -38,7 +38,7 @@ npm run explain -- "SELECT city, COUNT(*) AS n FROM customers GROUP BY city ORDE
 flowchart LR
     SQL --> Lexer --> Parser --> Binder["Binder<br/>names and types"]
     Binder --> Plan["Plan as written"]
-    Plan --> Optimizer["Optimizer<br/>8 rules"]
+    Plan --> Optimizer["Optimizer<br/>10 rules"]
     Stats["Statistics<br/>histograms, common values"] --> Optimizer
     Optimizer --> Executor
     Indexes["B+ trees"] --> Executor
@@ -48,17 +48,33 @@ flowchart LR
 | Rule | What it does |
 |---|---|
 | Work out constants | `amount > 5 * 100` becomes `amount > 500`, and `1 = 0` means no table is read at all |
-| Simplify outer joins | Turns a LEFT JOIN into a JOIN when a later filter would drop the unmatched rows anyway |
-| Filter early | Moves each condition down to the first place its columns exist, without breaking LEFT JOIN or HAVING |
-| Use indexes | Replaces a full read with a B+ tree range scan when the estimate says it's cheaper |
+| Flatten subqueries | Turns `EXISTS`, `IN` and one-aggregate-per-row subqueries into joins, runs the rest once where it can, and removes the edges around subqueries in `FROM` |
+| Simplify outer joins | Turns an outer join into a plain JOIN when a later filter would drop the unmatched rows anyway |
+| Filter early | Moves each condition down to the first place its columns exist, without breaking outer joins, `HAVING` or window functions |
+| Use indexes | Replaces a full read with a B+ tree range scan, or one lookup per value for `IN`, when the estimate says it's cheaper |
 | Pick join algorithms | Chooses between nested loop, hash join and index join by cost |
 | Reorder joins | Dynamic programming over sets of tables, the method from [Selinger et al., 1979](https://doi.org/10.1145/582095.582099) |
+| Skip the sort | Reads a table through an index that's already in the right order, backwards for `DESC`, and stops early for `LIMIT` |
 | Keep only the top rows | ORDER BY with LIMIT keeps a small heap instead of sorting everything |
 | Drop unused columns | Leaves columns behind when nothing above needs them |
 
 The executor is push-based. Each operator passes rows to the next one, and a `false` coming back stops everything upstream, which is how LIMIT ends a query early.
 
 Estimates come from per-column statistics: the number of distinct values, the most common values, and a 32-bucket histogram.
+
+### Subqueries
+
+As written, a subquery runs again for every row around it. For "orders far above that customer's average", that means reading the whole orders table 2,400 times:
+
+![The subquery hangs off the side of the plan and reads 5.76 million rows](docs/subquery.png)
+
+The optimizer rewrites it as one pass that works out every customer's average, joined back to the orders. That takes the query from 11,560,215 row operations to 12,632.
+
+The details are easy to get wrong, so they get the most tests:
+
+- `x NOT IN (…)` is never true if the list has a NULL, which a join can't express. It only becomes a join when neither side can be NULL.
+- `COUNT(*)` over no rows is 0, but a LEFT JOIN with no match gives NULL. The rewrite puts the 0 back.
+- A join isn't always better. For a single customer with an index on orders, running the subquery is cheaper, so each rewrite is priced and only kept if it pays.
 
 ### How work is counted
 
@@ -68,9 +84,11 @@ Time in a browser is noisy, so the engine counts **row operations**. The number 
 |---|---|
 | Full read | one per row in the table |
 | Index scan or lookup | one per tree level, plus one per entry read |
-| Nested loop | one per pair compared |
+| Nested loop | one per pair compared. Semi and anti joins stop at the first match |
 | Hash join | one per row on each side, plus one per candidate match |
-| Filter, group, distinct | one per row coming in |
+| Subquery | one per row coming in, plus the work of every time it runs |
+| Filter, group, distinct, `INTERSECT`, `EXCEPT` | one per row coming in |
+| Window functions | one per row, one per comparison to sort them, and one per row read again for a sliding frame |
 | Sort, top rows | one per comparison |
 | Output columns, stop after N | none |
 
@@ -82,13 +100,22 @@ Every example in the page, measured with the default indexes (`npm run explain` 
 
 | Query | As written | Optimized | Less work |
 |---|---:|---:|---:|
+| Gold members who spent the most on one order | 5,421,242,900 | 13,250 | 409,150× |
+| Latest orders, without sorting | 1,227,872 | 53 | 23,167× |
 | Four tables, written badly | 14,200,306 | 4,074 | 3,486× |
 | Best-selling dishes for Gold members | 12,639,491 | 5,956 | 2,122× |
-| Customers who never ordered | 1,205,402 | 10,711 | 113× |
+| Orders far above that customer's average | 11,560,215 | 12,632 | 915× |
+| Customers who never ordered | 665,557 | 6,356 | 105× |
 | A LEFT JOIN that isn't one | 149,118 | 3,288 | 45× |
 | One week, using an index | 4,866 | 120 | 41× |
+| Best two restaurants for each cuisine | 197,471 | 7,129 | 28× |
 | Revenue by cuisine | 198,956 | 8,359 | 24× |
+| Daily revenue with a 7-day average | 5,418 | 813 | 6.7× |
 | One month, hiding the index | 5,032 | 2,632 | 1.9× |
+| Top restaurants and cyclists in every city | 365 | 202 | 1.8× |
+| Cities with customers but no top-rated restaurant | 1,178 | 1,098 | 1.1× |
+
+The first one has a subquery inside a subquery, so as written its work multiplies twice. The page stops any plan at 25 million row operations and says so. Not every query has much to gain, as the last few show.
 
 Two of these filter on the same indexed column. `placed_on BETWEEN …` can use its index, but `SUBSTR(placed_on, 1, 7) = …` hides it.
 
@@ -98,13 +125,13 @@ Two of these filter on the same indexed column. `placed_on BETWEEN …` can use 
 
 An optimizer bug is easy to miss: the query still runs, it just quietly returns the wrong rows. So the main test uses **SQLite as the referee**.
 
-It writes random queries with joins, outer joins, NULLs, grouping, DISTINCT, CASE and LIMIT, and runs each one in both engines. Here it runs once after *every* optimization step, with random indexes and with random rules switched off, so a wrong answer points straight at the rule that caused it.
+It writes random queries that mix joins of every kind, nested and correlated subqueries, `WITH`, `UNION`, window functions, grouping, NULLs and `LIMIT`, and runs each one in both engines. Here it runs once after *every* optimization step, with random indexes and with random rules switched off, so a wrong answer points straight at the rule that caused it.
 
 ```bash
 npm test
 ```
 
-`npm test` checks 1,500 random queries. A longer run of 30,000 queries, which came to 107,249 plans, found no mismatches. To do a longer run yourself:
+`npm test` checks 1,500 random queries. A longer run of 30,000 queries, which came to 122,003 plans, found no mismatches. (It skipped 124 unoptimized plans that would have taken too long.) To do a longer run yourself:
 
 ```bash
 # Git Bash, macOS, Linux
@@ -116,18 +143,25 @@ FUZZ=10000 SEED=5 npm test
 $env:FUZZ=10000; $env:SEED=5; npm test
 ```
 
-The tests are tested too. `npm run plant-bugs` puts 16 bugs into copies of the engine, one at a time, such as a hash join that matches NULL with NULL. The suite catches all 16.
+The tests are tested too. `npm run plant-bugs` puts 35 bugs into copies of the engine, one at a time, such as a hash join that matches NULL with NULL. The suite catches all 35.
 
 ## What it supports
 
-`SELECT`, `DISTINCT`, `JOIN`, `LEFT JOIN`, `CROSS JOIN`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, `CASE`, `CAST`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `UPPER`, `LOWER`, `LENGTH`, `SUBSTR`, `ABS`, `ROUND` and `COALESCE`, with SQLite's rules for NULLs, integer division and case-insensitive `LIKE`. It's stricter than SQLite about types: comparing text with a number is an error here, not a guess.
+- **Queries:** `SELECT`, `DISTINCT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, `WITH`
+- **Joins:** `JOIN`, `LEFT`, `RIGHT`, `FULL` and `CROSS JOIN`
+- **Subqueries:** as a value, in `FROM`, and with `IN` and `EXISTS`, nested and correlated
+- **Combining results:** `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`
+- **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, and any aggregate, with `PARTITION BY`, `ORDER BY` and `ROWS` frames
+- **Expressions:** `CASE`, `CAST`, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `UPPER`, `LOWER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `ABS`, `ROUND`, `COALESCE`, `IFNULL`, `NULLIF`
 
-Not yet: subqueries, `UNION`, window functions, `RIGHT` and `FULL JOIN`, and anything that changes data. Two known gaps in the optimizer: `IN (…)` doesn't use an index, and indexes aren't used to skip a sort.
+It follows SQLite's rules for NULLs, integer division and case-insensitive `LIKE`. It's stricter than SQLite about types: comparing text with a number is an error here, not a guess.
+
+What it leaves out: anything that changes data, because this is about reading it. Also `WITH RECURSIVE`, `RANGE` frames with a number, subqueries in the `ON` of an outer join, and types beyond whole numbers, decimals and text. The optimizer doesn't combine two indexes on one table, and it picks a join order before it thinks about sorting.
 
 ## Where things are
 
 ```
-src/engine/   the database: lexer, parser, binder, btree, catalog, estimate, optimizer, executor
+src/engine/   the database: lexer, parser, binder, btree, catalog, estimate, optimizer, flatten, executor, window
 src/data/     the sample data (a made-up food delivery company) and example queries
 src/ui/       the page, in React. The engine runs in a web worker, so slow plans don't freeze it
 tests/        SQLite comparison, B+ tree checks, optimizer and error message tests

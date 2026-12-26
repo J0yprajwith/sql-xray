@@ -1,9 +1,9 @@
 import type { CompareOp, Expr, Value } from './ast.ts'
 import type { Catalog, ColumnStats } from './catalog.ts'
-import { columnsOf, compile, joinAnd, splitAnd } from './expr.ts'
+import { columnsOf, compile, hasOuter, joinAnd, splitAnd } from './expr.ts'
 import type { Compiled } from './expr.ts'
-import { inputs, walk } from './plan.ts'
-import type { Plan } from './plan.ts'
+import { inputs, schema, walk } from './plan.ts'
+import type { JoinType, Plan } from './plan.ts'
 
 export interface Estimate {
   rows: number
@@ -36,14 +36,26 @@ export class Estimator {
 
   constructor(catalog: Catalog, query: Plan) {
     this.catalog = catalog
-    for (const p of walk(query)) {
+    this.learn(query)
+  }
+
+  /** Remember where every column of a plan comes from. Ids are never reused, so this can only add. */
+  learn(plan: Plan) {
+    for (const p of walk(plan)) {
       if (p.op === 'scan') this.aliases.set(p.alias, p.table)
-      if (p.op === 'project') for (const i of p.items) this.computed.set(i.id, i.expr)
-      if (p.op === 'aggregate') for (const k of p.keys) if (k.id.startsWith('#key.')) this.computed.set(k.id, k.expr)
+      else if (p.op === 'project') for (const i of p.items) this.computed.set(i.id, i.expr)
+      else if (p.op === 'aggregate') {
+        for (const k of p.keys) if (k.expr.kind !== 'col' || k.expr.id !== k.id) this.computed.set(k.id, k.expr)
+      } else if (p.op === 'append' || p.op === 'setOp') {
+        const from = schema(p.left)
+        p.cols.forEach((id, i) => this.computed.set(id, { kind: 'col', id: from[i], name: id, type: 'NULL' }))
+      }
     }
   }
 
   stats(columnId: string): ColumnStats | undefined {
+    const behind = this.computed.get(columnId)
+    if (behind) return behind.kind === 'col' ? this.stats(behind.id) : undefined
     const dot = columnId.indexOf('.')
     const table = this.catalog.tables.get(this.aliases.get(columnId.slice(0, dot)) ?? '')
     return table?.stats.get(columnId.slice(dot + 1))
@@ -88,6 +100,16 @@ export class Estimator {
         const equal = equalFraction(stats, value)
         return clamp(cmp.op === '=' ? equal : 1 - stats.nullFraction - equal)
       }
+      // The value comes from an outer query, so it's known to exist but not what it is.
+      if (stats && cmp.op === '=') return (1 - stats.nullFraction) / Math.max(1, stats.distinct)
+    }
+    if (e.kind === 'in' && e.arg.kind === 'col' && !e.list.some((x) => columnsOf(x).size || hasOuter(x))) {
+      const stats = this.stats(e.arg.id)
+      if (stats) {
+        const values = new Set(e.list.map(constantValue).filter((v) => v !== null && v !== undefined))
+        const hit = [...values].reduce<number>((sum, v) => sum + equalFraction(stats, v), 0)
+        return clamp(e.negated ? 1 - stats.nullFraction - hit : hit)
+      }
     }
     const columns = [...columnsOf(e)]
     if (columns.length === 1) {
@@ -131,6 +153,24 @@ export class Estimator {
     return filters.length ? Math.max(1, all * this.selectivity(joinAnd(filters))) : all
   }
 
+  /** How many different combinations of these values come out of `input`. Columns of one table can't combine in more ways than it has rows. */
+  private combinations(exprs: Expr[], input: Plan, rows: number): number {
+    const byTable = new Map<string, number>()
+    for (const e of exprs) {
+      const [column, ...others] = columnsOf(e)
+      const table = column && !others.length ? column.slice(0, column.indexOf('.')) : ''
+      byTable.set(table, (byTable.get(table) ?? 1) * this.distinctFrom(e, input))
+    }
+    let total = 1
+    for (const [alias, combined] of byTable) {
+      const table = this.aliases.get(alias)
+      const own = [...walk(input)].find((p) => (p.op === 'scan' || p.op === 'indexScan' || p.op === 'lookup') && p.alias === alias)
+      const kept = own?.op === 'indexScan' ? this.selectivity(own.cond) * this.selectivity(own.filter) : own?.op === 'scan' || own?.op === 'lookup' ? this.selectivity(own.filter) : 1
+      total *= table ? Math.min(combined, Math.max(1, this.tableRows(table) * kept)) : combined
+    }
+    return distinctAmong(rows, total)
+  }
+
   // ── whole plans ──────────────────────────────────────────────────
 
   tableRows(table: string) {
@@ -143,15 +183,18 @@ export class Estimator {
   estimate(plan: Plan): Map<number, Estimate> {
     const out = new Map<number, Estimate>()
 
-    /** `share` is the part of the output a LIMIT above will actually ask for. */
-    const visit = (p: Plan, share: number): number => {
+    /**
+     * Returns the rows a node would produce if it ran once, to the end. `share` is the part of that a LIMIT above will
+     * actually ask for, and `runs` is how many times it runs, which is more than once inside a subquery.
+     */
+    const visit = (p: Plan, share: number, runs: number): number => {
       const done = (rows: number, work: number, streams = true) => {
-        const s = streams ? share : 1
-        out.set(p.uid, { rows: rows * share, work: work * s })
+        out.set(p.uid, { rows: rows * share * runs, work: work * (streams ? share : 1) * runs })
         return rows
       }
       switch (p.op) {
         case 'empty': return done(0, 0)
+        case 'single': return done(1, 0)
         case 'scan': {
           const n = this.tableRows(p.table)
           return done(atLeastOne(n * this.selectivity(p.filter), n), n)
@@ -159,49 +202,74 @@ export class Estimator {
         case 'indexScan': {
           const n = this.tableRows(p.table)
           const entries = n * this.selectivity(p.cond)
-          return done(atLeastOne(entries * this.selectivity(p.filter), n), entries + this.treeHeight(p.table, p.column))
+          return done(atLeastOne(entries * this.selectivity(p.filter), n), entries + this.treeHeight(p.table, p.column) * (p.points?.length ?? 1))
         }
         case 'lookup': throw new Error('Lookups are estimated with their join')
         case 'filter': {
-          const n = visit(p.input, share)
+          const n = visit(p.input, share, runs)
           return done(n * this.selectivity(p.pred), n)
         }
-        case 'project': return done(visit(p.input, share), 0)
+        case 'project': return done(visit(p.input, share, runs), 0)
+        case 'apply': {
+          const n = visit(p.input, share, runs)
+          const times = p.once ? runs * Math.min(1, n) : runs * share * n
+          const rows = visit(p.sub, 1, times)
+          // EXISTS and a plain value only need the first row.
+          const needed = p.mode === 'in' ? 1 : Math.min(1, 1 / Math.max(1, rows))
+          if (needed < 1) visit(p.sub, needed, times)
+          const compared = p.mode === 'in' ? (p.once ? rows / Math.max(1, n * share) : rows) : 0
+          return done(n, n + n * compared)
+        }
         case 'join': {
-          const left = visit(p.left, share)
+          const left = visit(p.left, share, runs)
           if (p.algo === 'index' && p.right.op === 'lookup') {
             const inner = p.right
-            const n = this.tableRows(inner.table)
-            const cost = this.indexJoinCost(left, inner)
+            const cost = this.indexJoinCost(left, inner, p.type)
             const kept = cost.entries * this.selectivity(inner.filter)
-            out.set(inner.uid, { rows: kept * share, work: cost.lookups * share })
-            const rows = kept * this.selectivity(p.residual)
-            return done(p.type === 'left' ? Math.max(rows, left) : Math.min(rows, left * n), left)
+            out.set(inner.uid, { rows: kept * share * runs, work: cost.lookups * share * runs })
+            const matches = cost.all * this.selectivity(inner.filter) * this.selectivity(p.residual)
+            return done(this.joinRows(p, left, this.tableRows(inner.table) * this.selectivity(inner.filter), matches), left)
           }
-          const right = visit(p.right, 1)
-          const matches = left * right * this.selectivity(p.on)
-          const rows = p.type === 'left' ? Math.max(matches, left) : matches
-          if (p.algo === 'nested') return done(rows, left * right)
-          const candidates = left * right * p.keys.reduce((s, k) => s * this.keySelectivity(k.left, k.right), 1)
-          out.set(p.uid, { rows: rows * share, work: right + (left + candidates) * share })
+          const right = visit(p.right, 1, runs)
+          const selectivity = this.selectivity(p.on)
+          const rows = this.joinRows(p, left, right, left * right * selectivity)
+          if (p.algo === 'nested') return done(rows, this.pairs(p.type, left, right, selectivity))
+          const candidates = this.hashCandidates(p.type, left, left * right * p.keys.reduce((s, k) => s * this.keySelectivity(k.left, k.right), 1), !!p.residual)
+          out.set(p.uid, { rows: rows * share * runs, work: (right + (left + candidates) * share) * runs })
+          return rows
+        }
+        case 'append': {
+          const left = visit(p.left, share, runs)
+          return done(left + visit(p.right, share, runs), 0)
+        }
+        case 'setOp': {
+          const right = visit(p.right, 1, runs)
+          const left = visit(p.left, share, runs)
+          // Repeats are dropped. Beyond that there's nothing to go on, so call it half.
+          const rows = this.combinations(columnsFrom(p.left), p.left, left) / 2
+          out.set(p.uid, { rows: rows * share * runs, work: (right + left * share) * runs })
           return rows
         }
         case 'aggregate': {
-          const n = visit(p.input, 1)
-          const groups = p.keys.length ? distinctAmong(n, p.keys.reduce((d, k) => d * this.distinctFrom(k.expr, p.input), 1)) : 1
+          const n = visit(p.input, 1, runs)
+          const groups = p.keys.length ? this.combinations(p.keys.map((k) => k.expr), p.input, n) : 1
           return done(groups, n, false)
         }
         case 'distinct': {
-          const n = visit(p.input, share)
-          const items = p.input.op === 'project' ? p.input.items : []
-          return done(distinctAmong(n, items.reduce((d, i) => d * this.distinctFrom(i.expr, p.input), 1)), n)
+          const n = visit(p.input, share, runs)
+          return done(this.combinations(columnsFrom(p.input), p.input, n), n)
+        }
+        case 'window': {
+          const n = visit(p.input, 1, runs)
+          const again = p.fns.reduce((sum, { frame: { start, end } }) => sum + (start.kind === 'unbounded' ? 0 : Math.min(n, end.offset - start.offset)), 0)
+          return done(n, n + sortWork(n) + n * again, false)
         }
         case 'sort': {
-          const n = visit(p.input, 1)
+          const n = visit(p.input, 1, runs)
           return done(n, sortWork(n), false)
         }
         case 'topN': {
-          const n = visit(p.input, 1)
+          const n = visit(p.input, 1, runs)
           const keep = Math.min(n, p.limit + p.offset)
           // Most rows lose to the worst one kept, for one comparison. Later rows replace it less and less often.
           const replaced = keep ? keep * Math.log(Math.max(1, n / keep)) : 0
@@ -209,15 +277,46 @@ export class Estimator {
         }
         case 'limit': {
           const wanted = p.limit + p.offset
-          const total = visit(p.input, 1)
+          const total = visit(p.input, 1, runs)
           const part = total > 0 ? Math.min(1, wanted / total) : 1
-          if (part < 1) for (const child of inputs(p)) visit(child, part * share)
+          if (part < 1) for (const child of inputs(p)) visit(child, part * share, runs)
           return done(Math.max(0, Math.min(total, wanted) - p.offset), 0)
         }
       }
     }
-    visit(plan, 1)
+    visit(plan, 1, 1)
     return out
+  }
+
+  /** Rows that come out of a join, given how many pairs match. */
+  joinRows(p: { type: JoinType; on: Expr | null; right: Plan }, left: number, right: number, matches: number) {
+    switch (p.type) {
+      case 'inner': return matches
+      case 'left': return Math.max(matches, left)
+      case 'full': return Math.max(matches, left, right)
+      case 'semi': return left * this.matched(p.on, right, matches / Math.max(1, left))
+      case 'anti': return left * (1 - this.matched(p.on, right, matches / Math.max(1, left)))
+    }
+  }
+
+  /** The fraction of left rows that have at least one partner. */
+  private matched(on: Expr | null, right: number, partners: number) {
+    const [only, ...others] = splitAnd(on)
+    if (only?.kind === 'bin' && only.op === '=' && !others.length) {
+      // On a plain equality, compare how many different values each side has.
+      const [a, b] = [this.distinct(only.left), this.distinct(only.right)]
+      if (Number.isFinite(a) && Number.isFinite(b)) return clamp(distinctAmong(right, Math.min(a, b)) / Math.max(1, a, b))
+    }
+    return 1 - Math.exp(-partners)
+  }
+
+  /** Pairs a nested loop compares. Semi and anti joins stop at the first match. */
+  pairs(type: JoinType, left: number, right: number, selectivity: number) {
+    return left * (type === 'semi' || type === 'anti' ? Math.min(right, 1 / Math.max(selectivity, 1e-9)) : right)
+  }
+
+  hashCandidates(type: JoinType, left: number, candidates: number, residual: boolean) {
+    return (type === 'semi' || type === 'anti') && !residual ? Math.min(left, candidates) : candidates
   }
 
   keySelectivity(left: Expr, right: Expr) {
@@ -225,10 +324,11 @@ export class Estimator {
   }
 
   /** Cost of looking up `outer` keys, one at a time, in the inner table's index. */
-  indexJoinCost(outer: number, inner: { alias: string; table: string; column: string; key: Expr }) {
+  indexJoinCost(outer: number, inner: { alias: string; table: string; column: string; key: Expr; filter: Expr | null }, type: JoinType) {
     const col: Expr = { kind: 'col', id: `${inner.alias}.${inner.column}`, name: inner.column, type: 'NULL' }
-    const entries = outer * this.tableRows(inner.table) * this.keySelectivity(inner.key, col)
-    return { entries, lookups: outer * this.treeHeight(inner.table, inner.column) + entries }
+    const all = outer * this.tableRows(inner.table) * this.keySelectivity(inner.key, col)
+    const entries = this.hashCandidates(type, outer, all, !!inner.filter)
+    return { all, entries, lookups: outer * this.treeHeight(inner.table, inner.column) + entries }
   }
 
   total(plan: Plan): number {
@@ -236,6 +336,11 @@ export class Estimator {
     for (const e of this.estimate(plan).values()) sum += e.work
     return sum
   }
+}
+
+/** A plan's output columns as expressions, seen through a projection if there is one. */
+function columnsFrom(p: Plan): Expr[] {
+  return p.op === 'project' ? p.items.map((i) => i.expr) : schema(p).map((id) => ({ kind: 'col', id, name: id, type: 'NULL' }))
 }
 
 function atLeastOne(rows: number, tableRows: number) {

@@ -25,7 +25,7 @@ export function Film({ step, before, children }: { step: TracedStep; before?: Tr
   }, [])
 
   const { nodes, cols, depth } = layout(step.plan)
-  const width = Math.min(216, Math.max(140, (space - GAP_X * (cols - 1) - 4) / cols))
+  const width = Math.min(216, Math.max(132, (space - GAP_X * (cols - 1) - 4) / cols))
   const x = (n: Placed) => n.col * (width + GAP_X) + 2
   const y = (n: Placed) => n.depth * (HEIGHT + GAP_Y) + TOP
 
