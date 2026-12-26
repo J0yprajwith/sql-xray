@@ -740,10 +740,13 @@ function noWindows(e: Expr, clause: string): Expr {
   return e
 }
 
+/** Names a likely alternative: one with nearly the same spelling, or one that starts with what was typed. */
 function suggest(wrong: string, options: string[]) {
   const best = options
     .map((o) => [o, editDistance(wrong.toLowerCase(), o.toLowerCase())] as const)
     .sort((a, b) => a[1] - b[1])[0]
+  const longer = wrong.length > 2 && options.find((o) => o.toLowerCase().startsWith(wrong.toLowerCase()))
+  if (longer) return ` Did you mean ${longer}?`
   return best && best[1] <= Math.max(1, Math.floor(wrong.length / 3)) ? ` Did you mean ${best[0]}?` : ''
 }
 

@@ -10,14 +10,28 @@ import type { IndexKey } from './protocol.ts'
 import { useEngine } from './useEngine.ts'
 
 const same = (a: IndexKey, b: IndexKey) => a.table === b.table && a.column === b.column
+const OWN = -1
+
+/** Something the reader switched on or off, and how much work the plan took before that. */
+interface Tweak {
+  what: string
+  before: number | null
+}
 
 export function App() {
+  /** Position in EXAMPLES. It stays the same while the reader edits the query. */
+  const [example, setExample] = useState(0)
   const [sql, setSql] = useState(EXAMPLES[0].sql)
   /** The last statement that was run, and how many times something has been run. */
   const [ran, setRan] = useState({ sql: EXAMPLES[0].sql, n: 0 })
   const [disabled, setDisabled] = useState<RuleId[]>([])
   const [stage, setStage] = useState<TracedStep['id']>('written')
-  const { result, state, setState, error, busy, send } = useEngine((table) => runQuery(`SELECT *\nFROM ${table}\nLIMIT 20`, false))
+  const [tweak, setTweak] = useState<Tweak | null>(null)
+  const top = useRef<HTMLElement>(null)
+  const answer = useRef<HTMLDivElement>(null)
+  const verdict = useRef<HTMLDivElement>(null)
+  const shelf = useRef<HTMLElement>(null)
+  const { result, state, setState, error, busy, send } = useEngine((table) => openTable(table))
   const { tables, indexes } = state
   const analysis = result?.analysis ?? null
 
@@ -25,121 +39,188 @@ export function App() {
   const runQuery = (text: string, apply: boolean) => {
     setSql(text)
     setStage('written')
+    setTweak(null)
     setRan(({ n }) => ({ sql: text, n: n + 1 }))
     send({ type: 'run', sql: text, indexes, disabled, apply })
   }
-  // What changed is about the final plan, so go there and run the same query again.
-  const again = (change: { indexes?: IndexKey[]; disabled?: RuleId[] }) => {
-    setStage('prune')
+  const pick = (i: number) => {
+    setExample(i)
+    if (i === OWN) setSql('')
+    else runQuery(EXAMPLES[i].sql, false)
+  }
+  const openTable = (table: string) => {
+    setExample(OWN)
+    runQuery(`SELECT *\nFROM ${table}\nLIMIT 20`, false)
+    show(answer.current)
+  }
+  /** Runs the same query again and goes to the step where the change shows. If there's no such step, that's the final plan. */
+  const again = (what: string, step: TracedStep['id'], change: { indexes?: IndexKey[]; disabled?: RuleId[] }) => {
+    const now = analysis?.steps.at(-1)
+    setTweak({ what, before: now && !now.stopped ? now.work : null })
+    setStage(step)
     send({ type: 'run', sql: ran.sql, indexes, disabled, apply: false, ...change })
   }
   useEffect(() => send({ type: 'run', sql: EXAMPLES[0].sql, indexes: state.indexes, disabled: [], apply: false }), [send])
 
   const toggleIndex = (key: IndexKey) => {
-    const next = indexes.some((i) => same(i, key)) ? indexes.filter((i) => !same(i, key)) : [...indexes, key]
+    const had = indexes.some((i) => same(i, key))
+    const next = had ? indexes.filter((i) => !same(i, key)) : [...indexes, key]
     setState({ tables, indexes: next })
-    again({ indexes: next })
+    again(`${had ? 'Without' : 'With'} an index on \`${key.table}.${key.column}\``, 'index', { indexes: next })
   }
   const toggleRule = (id: RuleId) => {
-    const next = disabled.includes(id) ? disabled.filter((r) => r !== id) : [...disabled, id]
+    const off = disabled.includes(id)
+    const next = off ? disabled.filter((r) => r !== id) : [...disabled, id]
     setDisabled(next)
-    again({ disabled: next })
+    again(`With "${RULES.find((r) => r.id === id)!.title}" switched ${off ? 'on' : 'off'}`, 'prune', { disabled: next })
+  }
+  const allOn = () => {
+    setDisabled([])
+    again('With every optimization switched on', 'prune', { disabled: [] })
   }
   const reset = () => {
     send({ type: 'reset' })
+    setDisabled([])
+    setExample(0)
     setSql(EXAMPLES[0].sql)
     setStage('written')
+    setTweak(null)
     setRan(({ n }) => ({ sql: EXAMPLES[0].sql, n: n + 1 }))
-    send({ type: 'run', sql: EXAMPLES[0].sql, indexes: DEFAULT_INDEXES, disabled, apply: false })
+    send({ type: 'run', sql: EXAMPLES[0].sql, indexes: DEFAULT_INDEXES, disabled: [], apply: false })
   }
 
   const steps = analysis?.steps ?? []
   const found = steps.findIndex((s) => s.id === stage)
   const at = found >= 0 ? found : steps.length - 1
+  const chosen = EXAMPLES[example] // undefined for a query of their own
+  const next = chosen && EXAMPLES[example + 1]
 
   return (
     <>
       <header>
         <h1>SQL X-Ray</h1>
-        <p>See what a database does to your query before it runs it.</p>
+        <p>Ask a question in SQL. See the answer, and how the database found it.</p>
       </header>
       <main>
-        <section className="ask" aria-label="Your query">
+        <section className="ask" aria-label="Your question" ref={top}>
           <label className="examples">
-            <span>Example</span>
-            <select
-              id="example"
-              value={EXAMPLES.findIndex((e) => e.sql === sql)}
-              onChange={(e) => {
-                runQuery(EXAMPLES[Number(e.target.value)].sql, false)
-              }}
-            >
-              <option value={-1} disabled>Your own query</option>
+            <span>Pick a question</span>
+            <select id="example" value={example} onChange={(e) => pick(Number(e.target.value))}>
               {[...new Set(EXAMPLES.map((e) => e.group))].map((group) => (
                 <optgroup key={group} label={group}>
                   {EXAMPLES.map((e, i) => e.group === group && <option key={e.title} value={i}>{e.title}</option>)}
                 </optgroup>
               ))}
+              <option value={OWN}>Write my own query</option>
             </select>
           </label>
-          <Editor sql={sql} onChange={setSql} onRun={() => runQuery(sql, true)} error={error} busy={busy} />
+          <p className="about">
+            {chosen ? chosen.about : (
+              <>
+                Start with SELECT and the columns you want, then FROM and a table.{' '}
+                <button className="link" onClick={() => show(shelf.current)}>See the tables</button>
+              </>
+            )}
+          </p>
+          <Editor
+            sql={sql}
+            onChange={setSql}
+            onRun={() => runQuery(sql, true)}
+            onUndo={chosen && sql !== chosen.sql ? () => runQuery(chosen.sql, false) : undefined}
+            error={error}
+            busy={busy}
+          />
+          {chosen?.tryThis && <p className="try"><b>Try this.</b> {chosen.tryThis}</p>}
         </section>
 
-        <div className="answer" aria-busy={busy}>
+        <div className="answer" aria-busy={busy} ref={answer}>
           {analysis ? (
             <>
-              <Verdict analysis={analysis} done={result!.message} />
-              <Stages steps={steps} at={at} onPick={(i) => setStage(steps[i].id)} />
-              <Film key={ran.n} step={steps[at]} before={steps[at - 1]}>
-                <nav aria-label="Step through">
+              {error && <p className="outcome">Your last change has a mistake in it, so this is still the answer to the query before it.</p>}
+              <Answer key={`answer ${ran.n}`} analysis={analysis} done={result!.message} />
+              <div className="verdict" ref={verdict}>
+                <Verdict analysis={analysis} tweak={busy ? null : tweak} />
+                {disabled.length > 0 && (
+                  <p className="tweak">
+                    {disabled.length === 1 ? '1 optimization is' : `${disabled.length} optimizations are`} switched off.{' '}
+                    <button className="link" onClick={allOn}>Switch {disabled.length === 1 ? 'it' : 'them'} back on</button>
+                  </p>
+                )}
+              </div>
+              {steps.length > 1 && <Stages steps={steps} at={at} onPick={(i) => setStage(steps[i].id)} />}
+              <Film key={ran.n} step={steps[at]} before={steps[at - 1]} place={steps.length > 1 ? `step ${at + 1} of ${steps.length}` : ''}>
+                {steps.length > 1 && <nav aria-label="Step through">
                   <button disabled={at === 0} onClick={() => setStage(steps[at - 1].id)}>Back</button>
                   <button disabled={at === steps.length - 1} onClick={() => setStage(steps[at + 1].id)}>
                     {at === steps.length - 1 ? 'Fully optimized' : `Next: ${steps[at + 1].title.toLowerCase()}`}
                   </button>
-                </nav>
+                </nav>}
               </Film>
-              <Advice analysis={analysis} onAdd={toggleIndex} />
-              {analysis.kind === 'query' && <Results analysis={analysis} />}
+              <Advice
+                analysis={analysis}
+                onAdd={(key) => {
+                  toggleIndex(key)
+                  show(verdict.current)
+                }}
+              />
+              {next && (
+                <button
+                  className="onward"
+                  onClick={() => {
+                    pick(example + 1)
+                    show(top.current)
+                  }}
+                >
+                  <span>Next question</span>
+                  <strong>{next.title}</strong>
+                </button>
+              )}
             </>
           ) : (
             <div className="film waiting">
-              {error ? 'Fix the query to see its plan.' : result?.message ?? (result ? 'This changes tables or indexes, so it has no plan. Press Run query to do it.' : 'Developing…')}
+              {error ? 'Fix the query to see its plan.' : result?.message ?? (result ? 'This changes tables or indexes, so it has no plan. Press Run query to do it.' : 'Working it out…')}
             </div>
           )}
         </div>
 
         <aside>
-          <section>
+          <section ref={shelf}>
             <h2>Tables</h2>
-            <p>Tap a column to add or drop its index.</p>
+            <p>
+              Tap a column to add or remove its index. An index is a sorted copy of that column, so the database can jump to a value
+              instead of reading every row.
+            </p>
             {tables.map(({ name: table, columns, count: n }) => (
               <div className="table" key={table}>
                 <h3>{table} <small>{rows(n)}</small></h3>
+                <button className="link" aria-label={`See rows of ${table}`} onClick={() => openTable(table)}>See rows</button>
                 <div className="chips">
                   {columns.map(({ name }) => {
                     const key = { table, column: name }
                     const on = indexes.some((i) => same(i, key))
                     return (
                       <button key={name} aria-pressed={on} aria-label={`Index on ${table}.${name}`} onClick={() => toggleIndex(key)}>
-                        {name}
+                        {on && <Tick />}{name}
                       </button>
                     )
                   })}
                 </div>
               </div>
             ))}
+            <p className="legend"><Tick /> has an index</p>
             <FilePicker onPick={(name, text) => send({ type: 'csv', name, text })} />
-            <button className="plain" onClick={reset}>Put the sample data back</button>
+            <button className="plain" onClick={reset}>Start over with the sample data</button>
           </section>
-          <section>
-            <h2>Optimizer rules</h2>
-            <p>Switch one off to see what it was worth.</p>
+          <details>
+            <summary>Switch off an optimization</summary>
+            <p>These are the tricks the optimizer knows. Tap one to switch it off, and see what it was worth.</p>
             <div className="chips">
-              {RULES.map((r) => (
-                <button key={r.id} aria-pressed={!disabled.includes(r.id)} onClick={() => toggleRule(r.id)}>{r.title}</button>
-              ))}
+              {RULES.map((r) => {
+                const on = !disabled.includes(r.id)
+                return <button key={r.id} aria-pressed={on} onClick={() => toggleRule(r.id)}>{on && <Tick />}{r.title}</button>
+              })}
             </div>
-          </section>
+          </details>
         </aside>
       </main>
       <footer>
@@ -151,6 +232,14 @@ export function App() {
     </>
   )
 }
+
+/** Brings a part of the page into view, for when a tap changes something further up. */
+function show(part: HTMLElement | null) {
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches
+  part?.scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' })
+}
+
+const Tick = () => <svg className="tick" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5 4.8 9.2 10 3.2" /></svg>
 
 /** Loads a CSV file as a table. The file is read in the browser and goes no further. */
 function FilePicker({ onPick }: { onPick: (name: string, text: string) => void }) {
@@ -174,7 +263,7 @@ function FilePicker({ onPick }: { onPick: (name: string, text: string) => void }
   )
 }
 
-function Verdict({ analysis, done }: { analysis: Analysis; done: string | null }) {
+function Verdict({ analysis, tweak }: { analysis: Analysis; tweak: Tweak | null }) {
   const { steps, kind } = analysis
   const [first, last] = [steps[0], steps[steps.length - 1]]
   const times = first.work / Math.max(1, last.work)
@@ -185,17 +274,29 @@ function Verdict({ analysis, done }: { analysis: Analysis; done: string | null }
     if (first.stopped) return `${same}, at least ${count(times)} times less work`
     if (times >= 10) return `${same}, ${count(times)} times less work`
     if (times >= 1.15) return `${same}, ${times.toFixed(1)} times less work`
-    return kind === 'query' ? 'This query was already lean' : 'This change was already lean'
+    return 'The optimizer had little to do here'
+  }
+  const cost = () => {
+    const [before, after] = [<b>{count(first.work)}</b>, <b>{count(last.work)}</b>]
+    if (last.stopped) return <>It was stopped after {after} row operations, even optimized. Add a filter, a join condition or an index.</>
+    if (first.stopped) return <>As written, it was stopped after {before} row operations. Optimized, it takes {after}.</>
+    if (first.work === last.work) return <>It takes {after} row operations, both as written and optimized.</>
+    return <>As written, it takes {before} row operations. Optimized, it takes {after}.</>
   }
   return (
-    <div className="verdict">
+    <>
       <h2>{headline()}</h2>
       <p>
-        {first.stopped ? <>As written, it was stopped after <b>{count(first.work)}</b> row operations. </> : <>As written, it takes <b>{count(first.work)}</b> row operations. </>}
-        {last.stopped ? 'So was the optimized plan. Add a filter, a join condition or an index.' : <>Optimized, it takes <b>{count(last.work)}</b>.</>}
+        {cost()}
       </p>
-      {kind !== 'query' && !last.stopped && <p className="outcome">{done ?? 'Nothing has changed yet. Press Run query to do it.'}</p>}
-    </div>
+      {tweak && tweak.before !== null && !last.stopped && (
+        <p className="tweak" role="status">
+          <Prose text={tweak.what} />
+          {tweak.before === last.work ? <>, nothing changes for this query.</> : <>, the work goes from <b>{count(tweak.before)}</b> to <b>{count(last.work)}</b>.</>}
+        </p>
+      )}
+      <p className="meaning">A row operation is one small piece of work, such as reading a row or comparing two of them.</p>
+    </>
   )
 }
 
@@ -208,7 +309,10 @@ function Stages({ steps, at, onPick }: { steps: TracedStep[]; at: number; onPick
   const height = (i: number) => Math.max(0.03, (logs[i] - floor) / Math.max(1, Math.max(...logs) - floor))
   return (
     <figure>
-      <figcaption>Row operations after each step, on a log scale</figcaption>
+      <figcaption>
+        Each bar is the work left after one more improvement. Tap one to see its plan. The heights use a log scale, which keeps the small
+        ones visible.
+      </figcaption>
       <div
         className="stages"
         role="tablist"
@@ -246,6 +350,7 @@ function Advice({ analysis, onAdd }: { analysis: Analysis; onAdd: (key: IndexKey
   return (
     <section className="advice">
       <h2>Make it faster still</h2>
+      {advice.length > 0 && <p>The engine tried an index on every column that could help this query. {advice.length > 1 ? 'These work best:' : 'This one works:'}</p>}
       {advice.slice(0, 3).map((a) => (
         <div key={`${a.table}.${a.column}`}>
           <p>An index on <code>{a.table}.{a.column}</code> would take this from {count(now)} to <b>{count(a.work)}</b> row operations.</p>
@@ -257,19 +362,32 @@ function Advice({ analysis, onAdd }: { analysis: Analysis; onAdd: (key: IndexKey
   )
 }
 
-const SHOWN = 50
+const FEW = 5
+const MOST = 50
 
-function Results({ analysis }: { analysis: Analysis }) {
-  const { columns, rows: all } = analysis
+/** The result of the query, or what became of the change it asked for. */
+function Answer({ analysis, done }: { analysis: Analysis; done: string | null }) {
+  const { columns, rows: all, kind, steps } = analysis
+  const [open, setOpen] = useState(false)
+  const shown = all.slice(0, open ? MOST : FEW)
+  if (steps[steps.length - 1].stopped) return null // the verdict says so
+  if (kind !== 'query') {
+    return (
+      <section className="results">
+        <h2>{done ? 'Done' : 'This query changes the data'}</h2>
+        <p className="outcome">{done ?? 'Nothing has changed yet. Press Run query to do it.'}</p>
+      </section>
+    )
+  }
   return (
     <section className="results">
-      <h2>{all.length ? rows(all.length) : 'No rows'}</h2>
+      <h2>Answer <small>{all.length ? rows(all.length) : 'no rows match'}</small></h2>
       {all.length > 0 && (
         <div className="scroll" tabIndex={0} role="region" aria-label="Query result">
           <table>
             <thead><tr>{columns.map((c, i) => <th key={i} className={c.type === 'TEXT' ? '' : 'number'}>{c.name}</th>)}</tr></thead>
             <tbody>
-              {all.slice(0, SHOWN).map((row, i) => (
+              {shown.map((row, i) => (
                 <tr key={i}>
                   {row.map((v, j) => <td key={j} className={columns[j].type === 'TEXT' ? '' : 'number'}>{v === null ? <i>NULL</i> : String(v)}</td>)}
                 </tr>
@@ -278,7 +396,11 @@ function Results({ analysis }: { analysis: Analysis }) {
           </table>
         </div>
       )}
-      {all.length > SHOWN && <p>Showing the first {SHOWN}.</p>}
+      {all.length > FEW && (
+        <button className="plain" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? `Show only ${FEW} rows` : all.length > MOST ? `Show the first ${MOST} rows` : `Show all ${all.length} rows`}
+        </button>
+      )}
     </section>
   )
 }

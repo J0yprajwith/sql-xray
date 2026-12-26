@@ -4,21 +4,25 @@ Write a SQL query and watch a database optimize it, one step at a time. Use the 
 
 **Try it: [sql-xray.vercel.app](https://sql-xray.vercel.app)**
 
-![A four-table query as written: 14.2 million row operations, with the most expensive join circled in red](docs/as-written.png)
+![The first question on the page: the SQL, its answer, how much work the optimizer saved, and the plan](docs/start.png)
 
 Under the page is a small database engine, written from scratch in TypeScript: a parser, B+ tree indexes, a cost-based optimizer and an executor. It uses no database or SQL library, and everything runs in the browser.
 
-After every optimization step the plan is **actually run**, so the numbers you see are measured. The example above starts at 14,200,306 row operations and ends at 4,074. Add the index the page suggests and it drops to 620.
+After every optimization step the plan is **actually run**, so the numbers you see are measured. The four-table example below starts at 14,200,306 row operations and ends at 4,074. Add the index the page suggests and it drops to 620.
+
+![A four-table query as written: 14.2 million row operations, with the most expensive join circled in red](docs/as-written.png)
 
 ## What you can do
 
+- **Start from a question.** Five short ones come first, from finding one order to joining and grouping, and each says in plain English what the SQL does and what to try next
+- **Look inside any table**, or write your own query
 - **Step through the optimizer** and see what each rule changed, why that was safe, and what it saved
-- **Click any operator** to see what it does, and how its real row count compares with the optimizer's estimate
+- **Click any box in the plan** to see what it does in plain words, what databases call it, and how its real row count compares with the optimizer's estimate
 - **Add or drop an index** by tapping a column, and see the plan change
 - **Change the data** with `INSERT`, `UPDATE` and `DELETE`, and see why every extra index makes writing slower
 - **Load your own CSV file** as a table. It's read in the browser and isn't sent anywhere
 - **Get index advice.** The engine tries every index that could help your query and reports the ones that cut the work
-- **Switch a rule off** to find out what it was worth
+- **Switch an optimization off** to find out what it was worth
 - **Make mistakes.** Errors say what's wrong and where: `customers has no column called nme. Did you mean name?`
 
 ## Run it
@@ -106,7 +110,7 @@ This is a model of an in-memory engine. A real database also has disk pages, cac
 
 ## Results
 
-Every example in the page, measured with the default indexes (`npm run explain` prints the first):
+Every example in the page, measured with the default indexes (`npm run explain` prints the plans of any query):
 
 | Query | As written | Optimized | Less work |
 |---|---:|---:|---:|
@@ -114,8 +118,10 @@ Every example in the page, measured with the default indexes (`npm run explain` 
 | Latest orders, without sorting | 1,227,872 | 53 | 23,167× |
 | Four tables, written badly | 14,200,306 | 4,074 | 3,486× |
 | Best-selling dishes for Gold members | 12,639,491 | 5,956 | 2,122× |
+| What happened to order 1200? | 4,800 | 4 | 1,200× |
 | Orders far above that customer's average | 11,560,215 | 12,632 | 915× |
 | Delete the orders of one city | 2,267,485 | 7,489 | 303× |
+| Who placed the biggest orders in Jamshedpur? | 1,205,373 | 5,376 | 224× |
 | Refunds on every day of a week, zeros included | 19,239 | 113 | 170× |
 | Two indexes for one OR | 4,811 | 32 | 150× |
 | Customers who never ordered | 665,557 | 6,356 | 105× |
@@ -123,8 +129,11 @@ Every example in the page, measured with the default indexes (`npm run explain` 
 | One week, using an index | 4,866 | 120 | 41× |
 | Best two restaurants for each cuisine | 197,471 | 7,129 | 28× |
 | Revenue by cuisine | 198,956 | 8,359 | 24× |
+| Which city brings in the most money? | 198,961 | 8,773 | 23× |
 | Refund old cancelled orders | 4,834 | 440 | 11× |
 | Daily revenue with a 7-day average | 5,418 | 813 | 6.7× |
+| What are the five biggest orders? | 27,338 | 4,921 | 5.6× |
+| Which customers live in Jamshedpur? | 1,004 | 504 | 2.0× |
 | One month, hiding the index | 5,032 | 2,632 | 1.9× |
 | Top restaurants and cyclists in every city | 365 | 202 | 1.8× |
 | Cities with customers but no top-rated restaurant | 1,178 | 1,098 | 1.1× |

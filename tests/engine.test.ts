@@ -12,6 +12,7 @@ const db = tiffin()
 const last = (a: Analysis) => a.steps.at(-1)!
 const nodes = <T extends Plan['op']>(a: Analysis, op: T) => [...walk(last(a).plan)].filter((p): p is Extract<Plan, { op: T }> => p.op === op)
 const run = (sql: string) => analyze(sql, db, { advise: false })
+const SLOW = EXAMPLES.find((e) => e.title === 'Four tables, written badly')!
 const traces = EXAMPLES.map(({ title, sql }) => ({ title, trace: analyze(sql, db, { advise: false, budget: 15_000_000 }) }))
 
 test('the sample data is the same every time', () => {
@@ -20,7 +21,7 @@ test('the sample data is the same every time', () => {
 })
 
 test('the four-table example does thousands of times less work once optimized', () => {
-  const a = traces[0].trace
+  const a = traces[EXAMPLES.indexOf(SLOW)].trace
   assert.ok(a.steps[0].work > 10_000_000)
   assert.ok(last(a).work < a.steps[0].work / 2000, `still ${last(a).work}`)
 })
@@ -297,6 +298,27 @@ test('LIMIT stops reading as soon as it has enough rows', () => {
   assert.equal(last(a).work, 5)
 })
 
+test('the "Try this" tips do what they promise', () => {
+  const example = (title: string) => EXAMPLES.find((e) => e.title === title)!.sql
+  // Every order id up to 2400 exists.
+  const one = example('What happened to order 1200?')
+  for (const id of [1, 2400]) assert.equal(run(one.replace('1200', String(id))).rows.length, 1)
+  // An index on city saves almost all the work.
+  const city = analyze(example('Which customers live in Jamshedpur?'), db)
+  assert.equal(`${city.advice[0].table}.${city.advice[0].column}`, 'customers.city')
+  assert.ok(city.advice[0].work * 10 < last(city).work)
+  // Without DESC the smallest orders come first.
+  const smallest = Math.min(...db.tables.get('orders')!.rows.map((r) => r![6] as number))
+  assert.equal(run(example('What are the five biggest orders?').replace(' DESC', '')).rows[0][2], smallest)
+  // City and cuisine can be swapped.
+  assert.equal(run(example('Which city brings in the most money?').replaceAll('restaurants.city', 'restaurants.cuisine')).rows[0][0], 'Biryani')
+  // Comparing the bare date gives the same answer and brings the index back.
+  const hidden = example('One month, hiding the index')
+  const bare = hidden.replace(/WHERE .*/, "WHERE placed_on BETWEEN '2026-03-01' AND '2026-03-31'")
+  assert.deepEqual(run(bare).rows, run(hidden).rows)
+  assert.ok(last(run(bare)).work * 3 < last(run(hidden)).work)
+})
+
 test('estimates stay within a factor of two of what really happens on the examples', () => {
   for (const { title, trace } of traces) {
     const step = last(trace)
@@ -307,7 +329,7 @@ test('estimates stay within a factor of two of what really happens on the exampl
 })
 
 test('index advice is measured, and following it delivers what it promised', () => {
-  const [first] = EXAMPLES
+  const first = SLOW
   const budget = 100_000 // the plan as written doesn't matter here, so don't wait for it
   const before = analyze(first.sql, db, { budget })
   const best = before.advice[0]
@@ -323,7 +345,7 @@ test('a function around an indexed column is pointed out', () => {
 })
 
 test('a plan that would run for too long is stopped, and the better plans still finish', () => {
-  const a = analyze(EXAMPLES[0].sql, db, { budget: 100_000, advise: false })
+  const a = analyze(SLOW.sql, db, { budget: 100_000, advise: false })
   assert.ok(a.steps[0].stopped)
   assert.ok(!last(a).stopped)
   assert.ok(a.rows.length)
@@ -331,6 +353,7 @@ test('a plan that would run for too long is stopped, and the better plans still 
 
 test('mistakes get an explanation and a position', () => {
   const cases: [string, RegExp, string | null][] = [
+    ['SELECT placed FROM orders', /Did you mean placed_on\?/, 'placed'],
     ['SELECT nme FROM customers', /no table here has a column called nme\. Did you mean name\?/i, 'nme'],
     ['SELECT c.nme FROM customers c', /customers has no column called nme\. Did you mean name\?/, 'nme'],
     ['SELECT name FROM custmers', /no table called custmers\. Did you mean customers\?/, 'custmers'],

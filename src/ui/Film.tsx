@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { TracedStep } from '../engine/index.ts'
-import { count, detail, explain, rows, surprise, title } from './describe.ts'
+import { count, detail, explain, rows, surprise, term, title } from './describe.ts'
 import { layout } from './layout.ts'
 import type { Placed } from './layout.ts'
 
@@ -14,7 +14,15 @@ export function Prose({ text }: { text: string }) {
   return text.split('`').map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))
 }
 
-export function Film({ step, before, children }: { step: TracedStep; before?: TracedStep; children?: React.ReactNode }) {
+interface Props {
+  step: TracedStep
+  before?: TracedStep
+  /** Where this step comes in the optimization, such as "step 2 of 5". */
+  place: string
+  children?: React.ReactNode
+}
+
+export function Film({ step, before, place, children }: Props) {
   const plate = useRef<HTMLDivElement>(null)
   const [space, setSpace] = useState(400)
   const [picked, setPicked] = useState<string | null>(null)
@@ -39,7 +47,7 @@ export function Film({ step, before, children }: { step: TracedStep; before?: Tr
   return (
     <section className="film" aria-label="Query plan">
       <div className="reading">
-        <h2>{step.title}</h2>
+        <h2>{step.title} <small>{place}</small></h2>
         <p>{step.why}</p>
         {step.notes.length > 0 && (
           <ul>
@@ -49,13 +57,14 @@ export function Film({ step, before, children }: { step: TracedStep; before?: Tr
         {before && !before.stopped && !step.stopped && (
           <dl>
             <Change name="Row operations" from={before.work} to={step.work} />
-            <Change name="Values moved between operators" from={before.moved} to={step.moved} />
+            {step.id === 'prune' && <Change name="Values passed along" from={before.moved} to={step.moved} />}
           </dl>
         )}
         {children}
       </div>
 
       <div className="plate" ref={plate}>
+        <p className="guide">Read this from the bottom up. Rows start in the tables and flow up to your answer, and a thicker line carries more of them. Tap a box to see what it does.</p>
         <div className="spine" style={{ width: cols * (width + GAP_X) - GAP_X + 4, height: depth * (HEIGHT + GAP_Y) - GAP_Y + TOP + 14 }}>
           <svg aria-hidden="true">
             {nodes.map((n) => n.parent && <Bone key={n.key} {...ends(n, n.parent)} rows={rowsOf(n)} />)}
@@ -119,15 +128,16 @@ function Finding({ node, step, share }: { node: Placed; step: TracedStep; share:
   const stats = step.stats.get(node.plan.uid) ?? { rows: 0, work: 0 }
   const estimate = step.estimates.get(node.plan.uid)
   const miss = step.stopped ? null : surprise(estimate, stats)
+  const name = term(node.plan)
   return (
     <div className="finding" aria-live="polite">
       <h3>{title(node.plan)}</h3>
       {detail(node.plan) && <code>{detail(node.plan)}</code>}
       <p>{explain(node.plan)}</p>
+      {name && <p className="term">Databases call this {/^[aeiou]/.test(name) ? 'an' : 'a'} <b>{name}</b>.</p>}
       <dl>
         <div><dt>Work</dt><dd>{count(stats.work)}{share >= 0.005 && <small> {Math.round(share * 100)}%</small>}</dd></div>
-        <div><dt>Rows out</dt><dd>{count(stats.rows)}</dd></div>
-        <div><dt>Rows expected</dt><dd>{count(estimate?.rows ?? 0)}</dd></div>
+        <div><dt>Rows passed up</dt><dd>{count(stats.rows)} <small>expected {count(estimate?.rows ?? 0)}</small></dd></div>
       </dl>
       {miss && <p className="miss">{miss}</p>}
     </div>

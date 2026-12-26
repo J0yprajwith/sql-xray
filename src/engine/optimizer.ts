@@ -61,7 +61,7 @@ export const RULES: Rule[] = [
   {
     id: 'index',
     title: 'Use indexes',
-    why: 'An index is a sorted tree. When a filter names an indexed column, the engine can walk straight to the matching rows and skip the rest of the table.',
+    why: 'An index keeps one column in sorted order, like the index at the back of a book. When a filter names that column, the database can go straight to the matching rows and skip the rest of the table.',
     apply: useIndexes,
   },
   {
@@ -73,7 +73,7 @@ export const RULES: Rule[] = [
   {
     id: 'reorder',
     title: 'Reorder joins',
-    why: 'Joins give the same answer in any order, but not at the same cost. The optimizer prices every order from the statistics and keeps the cheapest.',
+    why: 'Joins give the same answer in any order, but not at the same cost. The optimizer estimates what each order would cost and keeps the cheapest.',
     apply: reorderJoins,
   },
   {
@@ -85,13 +85,13 @@ export const RULES: Rule[] = [
   {
     id: 'topN',
     title: 'Keep only the top rows',
-    why: 'With ORDER BY and LIMIT, there is no need to sort everything. A small heap holds the best rows seen so far.',
+    why: "With ORDER BY and LIMIT, there is no need to sort everything. It's enough to remember the best rows seen so far.",
     apply: sortWithLimit,
   },
   {
     id: 'prune',
     title: 'Drop unused columns',
-    why: "Columns that nothing above needs are left behind when the table is read. The same rows are touched, but far less data moves between operators.",
+    why: "Columns that nothing above needs are left behind when the table is read. The same rows are touched, but far less data is passed along.",
     apply: pruneColumns,
   },
 ]
@@ -101,7 +101,10 @@ export function optimize(written: Plan, catalog: Catalog, disabled: ReadonlySet<
   const steps: Step[] = [
     {
       id: 'written', title: 'As written', notes: [], plan: written,
-      why: 'This is what the SQL literally says: join the tables in the order they appear by comparing every pair of rows, then filter, group and sort.' +
+      why: 'This is what the SQL literally says: ' +
+        ([...walk(written)].some((p) => p.op === 'join')
+          ? 'join the tables in the order they appear by comparing every pair of rows, then filter, group and sort.'
+          : 'read the table row by row, then do the rest of the query one part at a time.') +
         ([...walk(written)].some((p) => p.op === 'apply') ? ' Subqueries run again for every row.' : ''),
     },
   ]

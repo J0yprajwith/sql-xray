@@ -36,13 +36,15 @@ function highlight(sql: string, errorAt: number | null): Piece[] {
 
 interface Props {
   sql: string
+  /** Puts the example back the way it was. Only there once it has been changed. */
+  onUndo?: () => void
   onChange: (sql: string) => void
   onRun: () => void
   error: EngineError | null
   busy: boolean
 }
 
-export function Editor({ sql, onChange, onRun, error, busy }: Props) {
+export function Editor({ sql, onChange, onRun, onUndo, error, busy }: Props) {
   const back = useRef<HTMLPreElement>(null)
   const pieces = useMemo(() => highlight(sql, error?.pos ?? null), [sql, error])
 
@@ -64,12 +66,13 @@ export function Editor({ sql, onChange, onRun, error, busy }: Props) {
           aria-invalid={!!error}
           aria-describedby={error ? 'sql-error' : undefined}
           value={sql}
-          rows={Math.max(6, sql.split('\n').length)}
+          rows={Math.max(4, sql.split('\n').length)}
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
           autoComplete="off"
           wrap="off"
+          placeholder={'SELECT name, city\nFROM customers\nLIMIT 5'}
           onChange={(e) => onChange(e.target.value)}
           onScroll={(e) => back.current && (back.current.scrollLeft = e.currentTarget.scrollLeft)}
           onKeyDown={(e) => {
@@ -82,7 +85,7 @@ export function Editor({ sql, onChange, onRun, error, busy }: Props) {
       </div>
       {error && <p id="sql-error" className="error" role="alert">{error.message}</p>}
       <button className="run" type="submit">{busy ? 'Running…' : 'Run query'}</button>
-      <span className="keys">or Ctrl + Enter</span>
+      {onUndo ? <button className="link" type="button" onClick={onUndo}>Undo my changes</button> : <span className="keys">or Ctrl + Enter</span>}
     </form>
   )
 }
