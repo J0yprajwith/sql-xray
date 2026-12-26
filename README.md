@@ -2,6 +2,8 @@
 
 Write a SQL query and watch a database optimize it, one step at a time. Use the sample data, make your own tables, or load a CSV file.
 
+**Try it: [sql-xray.vercel.app](https://sql-xray.vercel.app)**
+
 ![A four-table query as written: 14.2 million row operations, with the most expensive join circled in red](docs/as-written.png)
 
 Under the page is a small database engine, written from scratch in TypeScript: a parser, B+ tree indexes, a cost-based optimizer and an executor. It uses no database or SQL library, and everything runs in the browser.
