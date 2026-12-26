@@ -14,6 +14,7 @@ const OWN = -1
 
 /** Something the reader switched on or off, and how much work the plan took before that. */
 interface Tweak {
+  kind: 'index' | 'rule'
   what: string
   before: number | null
 }
@@ -30,7 +31,6 @@ export function App() {
   const top = useRef<HTMLElement>(null)
   const answer = useRef<HTMLDivElement>(null)
   const verdict = useRef<HTMLDivElement>(null)
-  const shelf = useRef<HTMLElement>(null)
   const { result, state, setState, error, busy, send } = useEngine((table) => openTable(table))
   const { tables, indexes } = state
   const analysis = result?.analysis ?? null
@@ -54,10 +54,10 @@ export function App() {
     show(answer.current)
   }
   /** Runs the same query again and goes to the step where the change shows. If there's no such step, that's the final plan. */
-  const again = (what: string, step: TracedStep['id'], change: { indexes?: IndexKey[]; disabled?: RuleId[] }) => {
+  const again = (kind: Tweak['kind'], what: string, change: { indexes?: IndexKey[]; disabled?: RuleId[] }) => {
     const now = analysis?.steps.at(-1)
-    setTweak({ what, before: now && !now.stopped ? now.work : null })
-    setStage(step)
+    setTweak({ kind, what, before: now && !now.stopped ? now.work : null })
+    setStage(kind === 'index' ? 'index' : 'prune')
     send({ type: 'run', sql: ran.sql, indexes, disabled, apply: false, ...change })
   }
   useEffect(() => send({ type: 'run', sql: EXAMPLES[0].sql, indexes: state.indexes, disabled: [], apply: false }), [send])
@@ -66,17 +66,17 @@ export function App() {
     const had = indexes.some((i) => same(i, key))
     const next = had ? indexes.filter((i) => !same(i, key)) : [...indexes, key]
     setState({ tables, indexes: next })
-    again(`${had ? 'Without' : 'With'} an index on \`${key.table}.${key.column}\``, 'index', { indexes: next })
+    again('index', `${had ? 'Without' : 'With'} an index on \`${key.table}.${key.column}\``, { indexes: next })
   }
   const toggleRule = (id: RuleId) => {
     const off = disabled.includes(id)
     const next = off ? disabled.filter((r) => r !== id) : [...disabled, id]
     setDisabled(next)
-    again(`With "${RULES.find((r) => r.id === id)!.title}" switched ${off ? 'on' : 'off'}`, 'prune', { disabled: next })
+    again('rule', `With "${RULES.find((r) => r.id === id)!.title}" switched ${off ? 'on' : 'off'}`, { disabled: next })
   }
   const allOn = () => {
     setDisabled([])
-    again('With every optimization switched on', 'prune', { disabled: [] })
+    again('rule', 'With every optimization switched on', { disabled: [] })
   }
   const reset = () => {
     send({ type: 'reset' })
@@ -95,50 +95,75 @@ export function App() {
   const chosen = EXAMPLES[example] // undefined for a query of their own
   const next = chosen && EXAMPLES[example + 1]
 
+  /** What the last switch did, repeated next to the switches because the headline may be off the screen. */
+  const effect = (kind: Tweak['kind']) => tweak?.kind === kind && !busy && analysis && (
+    <div className="tweak">
+      <Effect tweak={tweak} analysis={analysis} />
+      <button className="link" onClick={() => show(verdict.current)}>See the plan</button>
+    </div>
+  )
+
   return (
     <>
       <header>
-        <h1>SQL X-Ray</h1>
+        <h1><Mark />SQL X-Ray</h1>
         <p>Ask a question in SQL. See the answer, and how the database found it.</p>
+        <nav aria-label="Site">
+          <a href="https://github.com/J0yprajwith/sql-xray" target="_blank" rel="noopener"><span>Code on&nbsp;</span>GitHub</a>
+          <ThemeSwitch />
+        </nav>
       </header>
-      <main>
-        <section className="ask" aria-label="Your question" ref={top}>
-          <label className="examples">
-            <span>Pick a question</span>
-            <select id="example" value={example} onChange={(e) => pick(Number(e.target.value))}>
-              {[...new Set(EXAMPLES.map((e) => e.group))].map((group) => (
-                <optgroup key={group} label={group}>
-                  {EXAMPLES.map((e, i) => e.group === group && <option key={e.title} value={i}>{e.title}</option>)}
-                </optgroup>
-              ))}
-              <option value={OWN}>Write my own query</option>
-            </select>
-          </label>
-          <p className="about">
-            {chosen ? chosen.about : (
-              <>
-                Start with SELECT and the columns you want, then FROM and a table.{' '}
-                <button className="link" onClick={() => show(shelf.current)}>See the tables</button>
-              </>
+      <main aria-busy={busy}>
+        <div className="band split first">
+          <section className="ask" aria-label="Your question" ref={top}>
+            <label className="examples">
+              <span>Pick a question</span>
+              <select id="example" value={example} onChange={(e) => pick(Number(e.target.value))}>
+                {[...new Set(EXAMPLES.map((e) => e.group))].map((group) => (
+                  <optgroup key={group} label={group}>
+                    {EXAMPLES.map((e, i) => e.group === group && <option key={e.title} value={i}>{e.title}</option>)}
+                  </optgroup>
+                ))}
+                <option value={OWN}>Write my own query</option>
+              </select>
+            </label>
+            <p className="about">
+              {chosen ? chosen.about : 'Start with SELECT and the columns you want, then FROM and a table. These are the tables and their columns:'}
+            </p>
+            {!chosen && (
+              <dl className="crib">
+                {tables.map((t) => <div key={t.name}><dt>{t.name}</dt><dd>{t.columns.map((c) => c.name).join(', ')}</dd></div>)}
+              </dl>
             )}
-          </p>
-          <Editor
-            sql={sql}
-            onChange={setSql}
-            onRun={() => runQuery(sql, true)}
-            onUndo={chosen && sql !== chosen.sql ? () => runQuery(chosen.sql, false) : undefined}
-            error={error}
-            busy={busy}
-          />
-          {chosen?.tryThis && <p className="try"><b>Try this.</b> {chosen.tryThis}</p>}
-        </section>
+            <Editor
+              sql={sql}
+              onChange={setSql}
+              onRun={() => runQuery(sql, true)}
+              onUndo={chosen && sql !== chosen.sql ? () => runQuery(chosen.sql, false) : undefined}
+              error={error}
+              busy={busy}
+            />
+            {chosen?.tryThis && <p className="try"><b>Try this.</b> {chosen.tryThis}</p>}
+          </section>
+          <section className="answer" aria-label="Answer" ref={answer}>
+            {analysis ? (
+              <>
+                {error && <p className="outcome">Your last change has a mistake in it, so this is still the answer to the query before it.</p>}
+                <Answer key={ran.n} analysis={analysis} done={result!.message} />
+              </>
+            ) : (
+              <p className="outcome">
+                {error ? 'Fix the query to see its answer.' : result?.message ?? (result ? 'This changes tables or indexes, so it has no plan. Press Run query to do it.' : 'Working it out…')}
+              </p>
+            )}
+          </section>
+        </div>
 
-        <div className="answer" aria-busy={busy} ref={answer}>
-          {analysis ? (
-            <>
-              {error && <p className="outcome">Your last change has a mistake in it, so this is still the answer to the query before it.</p>}
-              <Answer key={`answer ${ran.n}`} analysis={analysis} done={result!.message} />
-              <div className="verdict" ref={verdict}>
+        {!analysis && !result && !error && <div className="film waiting" />}
+        {analysis && (
+          <>
+            <div className="band split work" ref={verdict}>
+              <div className="verdict">
                 <Verdict analysis={analysis} tweak={busy ? null : tweak} />
                 {disabled.length > 0 && (
                   <p className="tweak">
@@ -148,52 +173,57 @@ export function App() {
                 )}
               </div>
               {steps.length > 1 && <Stages steps={steps} at={at} onPick={(i) => setStage(steps[i].id)} />}
-              <Film key={ran.n} step={steps[at]} before={steps[at - 1]} place={steps.length > 1 ? `step ${at + 1} of ${steps.length}` : ''}>
-                {steps.length > 1 && <nav aria-label="Step through">
+            </div>
+            <Film key={ran.n} step={steps[at]} before={steps[at - 1]} place={steps.length > 1 ? `step ${at + 1} of ${steps.length}` : ''}>
+              {steps.length > 1 && (
+                <nav aria-label="Step through">
                   <button disabled={at === 0} onClick={() => setStage(steps[at - 1].id)}>Back</button>
                   <button disabled={at === steps.length - 1} onClick={() => setStage(steps[at + 1].id)}>
                     {at === steps.length - 1 ? 'Fully optimized' : `Next: ${steps[at + 1].title.toLowerCase()}`}
                   </button>
-                </nav>}
-              </Film>
-              <Advice
-                analysis={analysis}
-                onAdd={(key) => {
-                  toggleIndex(key)
-                  show(verdict.current)
-                }}
-              />
-              {next && (
-                <button
-                  className="onward"
-                  onClick={() => {
-                    pick(example + 1)
-                    show(top.current)
-                  }}
-                >
-                  <span>Next question</span>
-                  <strong>{next.title}</strong>
-                </button>
+                </nav>
               )}
-            </>
-          ) : (
-            <div className="film waiting">
-              {error ? 'Fix the query to see its plan.' : result?.message ?? (result ? 'This changes tables or indexes, so it has no plan. Press Run query to do it.' : 'Working it out…')}
-            </div>
-          )}
-        </div>
+            </Film>
+            <Advice
+              analysis={analysis}
+              onAdd={(key) => {
+                toggleIndex(key)
+                show(verdict.current)
+              }}
+            />
+            {next && (
+              <button
+                className="onward"
+                onClick={() => {
+                  pick(example + 1)
+                  show(top.current)
+                }}
+              >
+                <span>Next question</span>
+                <strong>{next.title}</strong>
+              </button>
+            )}
+          </>
+        )}
 
-        <aside>
-          <section ref={shelf}>
+        <section className="band split shelf">
+          <div className="lead">
             <h2>Tables</h2>
             <p>
               Tap a column to add or remove its index. An index is a sorted copy of that column, so the database can jump to a value
               instead of reading every row.
             </p>
+            <p><Tick /> has an index</p>
+            {effect('index')}
+            <div className="actions">
+              <FilePicker onPick={(name, text) => send({ type: 'csv', name, text })} />
+              <button className="plain" onClick={reset}>Start over with the sample data</button>
+            </div>
+          </div>
+          <div className="rows">
             {tables.map(({ name: table, columns, count: n }) => (
               <div className="table" key={table}>
                 <h3>{table} <small>{rows(n)}</small></h3>
-                <button className="link" aria-label={`See rows of ${table}`} onClick={() => openTable(table)}>See rows</button>
                 <div className="chips">
                   {columns.map(({ name }) => {
                     const key = { table, column: name }
@@ -205,33 +235,60 @@ export function App() {
                     )
                   })}
                 </div>
+                <button className="link" aria-label={`See rows of ${table}`} onClick={() => openTable(table)}>See rows</button>
               </div>
             ))}
-            <p className="legend"><Tick /> has an index</p>
-            <FilePicker onPick={(name, text) => send({ type: 'csv', name, text })} />
-            <button className="plain" onClick={reset}>Start over with the sample data</button>
-          </section>
-          <details>
-            <summary>Switch off an optimization</summary>
+          </div>
+        </section>
+        <section className="band split rules">
+          <div className="lead">
+            <h2>Switch off an optimization</h2>
             <p>These are the tricks the optimizer knows. Tap one to switch it off, and see what it was worth.</p>
-            <div className="chips">
-              {RULES.map((r) => {
-                const on = !disabled.includes(r.id)
-                return <button key={r.id} aria-pressed={on} onClick={() => toggleRule(r.id)}>{on && <Tick />}{r.title}</button>
-              })}
-            </div>
-          </details>
-        </aside>
+            {effect('rule')}
+          </div>
+          <div className="chips">
+            {RULES.map((r) => {
+              const on = !disabled.includes(r.id)
+              return <button key={r.id} aria-pressed={on} onClick={() => toggleRule(r.id)}>{on && <Tick />}{r.title}</button>
+            })}
+          </div>
+        </section>
       </main>
       <footer>
-        <p>
-          The parser, B+ tree, optimizer and executor are written from scratch and run in this page. Nothing is sent anywhere.
-          Tiffin, the food delivery company in the data, is made up.
-        </p>
+        <p>The parser, B+ tree, optimizer and executor are written from scratch and run in this page. Nothing is sent anywhere.</p>
+        <p>Tiffin, the food delivery company in the data, is made up.</p>
       </footer>
     </>
   )
 }
+
+/** Dark unless the reader has picked light. The choice is remembered where the browser allows it. */
+function ThemeSwitch() {
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme ?? 'dark')
+  const other = theme === 'dark' ? 'light' : 'dark'
+  return (
+    <button
+      onClick={() => {
+        document.documentElement.dataset.theme = other
+        setTheme(other)
+        try {
+          localStorage.setItem('theme', other)
+        } catch {
+          // Private windows can refuse. The page still changes, it just won't remember.
+        }
+      }}
+    >
+      {other === 'light' ? 'Light' : 'Dark'} mode
+    </button>
+  )
+}
+
+const Mark = () => (
+  <svg className="mark" viewBox="0 0 32 32" aria-hidden="true">
+    <path d="M0 0h24l8 8v24H0z" />
+    <g><rect x="6" y="5" width="11" height="6" rx="2" /><rect x="6" y="13" width="11" height="6" rx="2" /><rect x="6" y="21" width="11" height="6" rx="2" /><path d="M17 15h5q4 0 4 4v3h-3v-3q0-1-1-1h-5z" /></g>
+  </svg>
+)
 
 /** Brings a part of the page into view, for when a tap changes something further up. */
 function show(part: HTMLElement | null) {
@@ -289,14 +346,22 @@ function Verdict({ analysis, tweak }: { analysis: Analysis; tweak: Tweak | null 
       <p>
         {cost()}
       </p>
-      {tweak && tweak.before !== null && !last.stopped && (
-        <p className="tweak" role="status">
-          <Prose text={tweak.what} />
-          {tweak.before === last.work ? <>, nothing changes for this query.</> : <>, the work goes from <b>{count(tweak.before)}</b> to <b>{count(last.work)}</b>.</>}
-        </p>
-      )}
+      {tweak && <div className="tweak" role="status"><Effect tweak={tweak} analysis={analysis} /></div>}
       <p className="meaning">A row operation is one small piece of work, such as reading a row or comparing two of them.</p>
     </>
+  )
+}
+
+function Effect({ tweak: { what, before }, analysis }: { tweak: Tweak; analysis: Analysis }) {
+  const last = analysis.steps[analysis.steps.length - 1]
+  return (
+    <p>
+      <Prose text={what} />
+      {last.stopped ? ', this query is stopped before it can finish.'
+        : before === null ? <>, the work is now <b>{count(last.work)}</b>.</>
+        : before === last.work ? ', nothing changes for this query.'
+        : <>, the work goes from <b>{count(before)}</b> to <b>{count(last.work)}</b>.</>}
+    </p>
   )
 }
 
@@ -348,16 +413,20 @@ function Advice({ analysis, onAdd }: { analysis: Analysis; onAdd: (key: IndexKey
   if (!advice.length && !hints.length) return null
   const now = steps[steps.length - 1].work
   return (
-    <section className="advice">
-      <h2>Make it faster still</h2>
-      {advice.length > 0 && <p>The engine tried an index on every column that could help this query. {advice.length > 1 ? 'These work best:' : 'This one works:'}</p>}
-      {advice.slice(0, 3).map((a) => (
-        <div key={`${a.table}.${a.column}`}>
-          <p>An index on <code>{a.table}.{a.column}</code> would take this from {count(now)} to <b>{count(a.work)}</b> row operations.</p>
-          <button onClick={() => onAdd({ table: a.table, column: a.column })}>Add index</button>
-        </div>
-      ))}
-      {hints.map((h) => <p key={h}><Prose text={h} /></p>)}
+    <section className="band split advice">
+      <div className="lead">
+        <h2>Make it faster still</h2>
+        {advice.length > 0 && <p>The engine tried an index on every column that could help this query. {advice.length > 1 ? 'These work best.' : 'This one works.'}</p>}
+      </div>
+      <div className="rows">
+        {advice.slice(0, 3).map((a) => (
+          <div key={`${a.table}.${a.column}`}>
+            <p>An index on <code>{a.table}.{a.column}</code> would take this from {count(now)} to <b>{count(a.work)}</b> row operations.</p>
+            <button onClick={() => onAdd({ table: a.table, column: a.column })}>Add index</button>
+          </div>
+        ))}
+        {hints.map((h) => <div key={h}><p><Prose text={h} /></p></div>)}
+      </div>
     </section>
   )
 }
@@ -373,17 +442,17 @@ function Answer({ analysis, done }: { analysis: Analysis; done: string | null })
   if (steps[steps.length - 1].stopped) return null // the verdict says so
   if (kind !== 'query') {
     return (
-      <section className="results">
+      <div className="results">
         <h2>{done ? 'Done' : 'This query changes the data'}</h2>
         <p className="outcome">{done ?? 'Nothing has changed yet. Press Run query to do it.'}</p>
-      </section>
+      </div>
     )
   }
   return (
-    <section className="results">
+    <div className="results">
       <h2>Answer <small>{all.length ? rows(all.length) : 'no rows match'}</small></h2>
       {all.length > 0 && (
-        <div className="scroll" tabIndex={0} role="region" aria-label="Query result">
+        <div className={all.length === 1 && columns.length <= 4 ? 'scroll solo' : 'scroll'} tabIndex={0} role="region" aria-label="Query result">
           <table>
             <thead><tr>{columns.map((c, i) => <th key={i} className={c.type === 'TEXT' ? '' : 'number'}>{c.name}</th>)}</tr></thead>
             <tbody>
@@ -401,6 +470,6 @@ function Answer({ analysis, done }: { analysis: Analysis; done: string | null })
           {open ? `Show only ${FEW} rows` : all.length > MOST ? `Show the first ${MOST} rows` : `Show all ${all.length} rows`}
         </button>
       )}
-    </section>
+    </div>
   )
 }

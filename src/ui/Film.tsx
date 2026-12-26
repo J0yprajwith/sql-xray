@@ -33,7 +33,7 @@ export function Film({ step, before, place, children }: Props) {
   }, [])
 
   const { nodes, cols, depth } = layout(step.plan)
-  const width = Math.min(216, Math.max(132, (space - GAP_X * (cols - 1) - 4) / cols))
+  const width = Math.min(260, Math.max(132, (space - GAP_X * (cols - 1) - 4) / cols))
   const x = (n: Placed) => n.col * (width + GAP_X) + 2
   const y = (n: Placed) => n.depth * (HEIGHT + GAP_Y) + TOP
 
