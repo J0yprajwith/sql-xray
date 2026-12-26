@@ -38,7 +38,7 @@ const BUGS: Bug[] = [
   { name: 'Leaf splits lose the link to the next leaf', file: btree, code: 'next: node.next, prev: node }', broken: 'next: null, prev: node }' },
   { name: 'Leaf splits leave the next leaf pointing back at the wrong one', file: btree, code: 'if (node.next) node.next.prev = right', broken: '' },
   { name: 'Hash joins match NULL with NULL', file: executor, code: 'return key.includes(null) ? null : hashKey(key)', broken: 'return hashKey(key)' },
-  { name: 'Heap ties come out in any order', file: executor, code: 'return a.at - b.at', broken: 'return 0' },
+  { name: 'Heap ties come out in any order', file: executor, code: 'compareKeys(a.keys, b.keys) || a.at - b.at', broken: 'compareKeys(a.keys, b.keys)' },
   { name: 'OFFSET is ignored when LIMIT is near', file: executor, code: 'best.slice(p.offset)', broken: 'best.slice(0, p.limit)' },
   { name: 'NOT IN ignores NULLs in the list', file: expr, code: 'return sawNull ? null : 1 - hit', broken: 'return 1 - hit' },
   { name: 'FALSE AND NULL is NULL when the NULL comes first', file: expr, code: 'return b === 0 ? 0 : a === null || b === null ? null : 1\n', broken: 'return a === null || b === null ? null : 1\n' },
@@ -57,8 +57,19 @@ const BUGS: Bug[] = [
   { name: 'A semi join returns a row once per partner', file: executor, code: "return [open && p.type !== 'semi', open]", broken: 'return [open, open]' },
   { name: 'EXCEPT keeps repeats', file: executor, code: 'if (other.has(hash) !== wanted || seen.has(hash)) return true', broken: 'if (other.has(hash) !== wanted) return true' },
   { name: 'IN (SELECT …) forgets that a NULL makes "no" uncertain', file: executor, code: 'found.has(null) ? null : 0', broken: '0' },
-  { name: 'Ties in a running total are added one at a time', file: windows, code: "frame.unit === 'range' ? peer[i] : i", broken: 'i' },
+  { name: 'Ties in a running total are added one at a time', file: windows, code: "if (e.kind === 'current') return peer", broken: "if (e.kind === 'current') return i" },
   { name: 'RANK counts tied rows', file: windows, code: "case 'RANK': return all((i) => first[i] + 1)", broken: "case 'RANK': return all((i) => i + 1)" },
+  { name: 'Deleting from a tree leaves nodes nearly empty', file: btree, code: 'if (node.children[i].keys.length < this.order >> 1) this.refill(node, i)', broken: '' },
+  { name: 'Merging two leaves breaks the chain going back', file: btree, code: 'if (from.next) from.next.prev = into', broken: '' },
+  { name: 'An update forgets the indexes', file: 'src/engine/catalog.ts', code: 'if (after !== null) tree.insert(after, id)', broken: '' },
+  { name: 'OR returns a row once for every part it matches', file: executor, code: 'if (seen.has(id)) return true', broken: '' },
+  { name: 'UNION in a recursive query keeps repeats', file: executor, code: 'const seen = p.distinct ? new Set<Value>() : null', broken: 'const seen = null as Set<Value> | null' },
+  { name: 'Each round of a recursive query sees every row so far', file: executor, code: '      next = []\n      run(p.step, take)', broken: '      next = [...next]\n      run(p.step, take)' },
+  { name: 'IS is treated like = for NULLs', file: optimizer, code: "if (e.op === 'IS' || e.op === 'IS NOT') return new Set()", broken: '' },
+  { name: 'NULLS LAST is ignored', file: executor, code: "if (nulls && (a[i] === null) !== (b[i] === null)) return (a[i] === null) === (nulls === 'first') ? -1 : 1", broken: '' },
+  { name: 'RANGE frames count rows instead of values', file: windows, code: "if (frame.unit === 'rows') return", broken: "if (frame.unit !== 'groups') return" },
+  { name: 'A subquery that needs both sides of an outer join only gets one', file: binder, code: 'else if (fits(other)) [e, plan]', broken: 'else if (true) [e, plan]' },
+  { name: 'USING takes its value from the side that can be missing', file: binder, code: "join.type === 'right' ? r :", broken: "join.type === 'right' ? l :" },
   { name: 'Two subqueries with the same alias share their columns', file: binder, code: 'for (let n = 2; this.aliases.has(alias); n++) alias = `${wanted}_${n}`', broken: '' },
 ]
 
@@ -69,18 +80,21 @@ async function survives(bug: Bug): Promise<boolean> {
   for (const part of ['src', 'tests', 'package.json']) cpSync(join(root, part), join(copy, part), { recursive: true })
   const path = join(copy, bug.file)
   const source = readFileSync(path, 'utf8')
-  if (source.split(bug.code).length !== 2) throw new Error(`"${bug.name}" no longer matches exactly one place in ${bug.file}`)
   writeFileSync(path, source.replace(bug.code, () => bug.broken))
   const passes = (tests: string[]) => new Promise<boolean>((resolve) => {
     spawn(process.execPath, ['--no-warnings', '--test', ...tests], { cwd: copy, stdio: 'ignore' }).on('close', (code) => resolve(code === 0))
   })
   try {
     // The quick tests go first, so most bugs are caught in a second or two.
-    return (await passes(['tests/btree.test.ts', 'tests/engine.test.ts'])) && (await passes(['tests/sqlite.test.ts']))
+    return (await passes(['tests/btree.test.ts', 'tests/engine.test.ts', 'tests/writes.test.ts'])) && (await passes(['tests/sqlite.test.ts']))
   } finally {
     rmSync(copy, { recursive: true, force: true })
   }
 }
+
+// Check that every bug still has a place to go before spending minutes on the first ones.
+const lost = BUGS.filter((b) => readFileSync(join(root, b.file), 'utf8').split(b.code).length !== 2)
+if (lost.length) throw new Error(`These don't match exactly one place in the code any more: ${lost.map((b) => b.name).join('; ')}`)
 
 const queue = [...BUGS]
 const survivors: string[] = []

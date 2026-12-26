@@ -8,6 +8,9 @@ export interface AggSpec {
   fn: AggFn
   arg: Expr | null
   distinct: boolean
+  /** For GROUP_CONCAT */
+  separator?: string
+  order?: SortKey[]
 }
 
 export interface WindowSpec {
@@ -21,6 +24,7 @@ export interface WindowSpec {
 export interface SortKey {
   expr: Expr
   desc: boolean
+  nulls?: 'first' | 'last'
 }
 
 export interface Bound {
@@ -60,6 +64,26 @@ export interface IndexScan extends Base {
   filter: Expr | null
 }
 
+/** What an index is asked for: a range, or separate values. */
+export interface IndexRange {
+  column: string
+  cond: Expr | null
+  lo?: Bound
+  hi?: Bound
+  points?: Expr[]
+}
+
+/** Answers `a OR b` by asking an index for each part and leaving out rows that were already found. */
+export interface IndexUnion extends Base {
+  op: 'indexUnion'
+  table: string
+  alias: string
+  cols: string[]
+  ranges: IndexRange[]
+  /** The whole condition, checked again on every row, because an index may only know part of it. */
+  filter: Expr
+}
+
 /** The inner side of an index join: one tree lookup for every row from the outer side. */
 export interface Lookup extends Base {
   op: 'lookup'
@@ -89,12 +113,12 @@ export interface Join extends Base {
   keys: { left: Expr; right: Expr }[]
   /** For hash and index joins: what still has to be checked on each candidate pair. */
   residual: Expr | null
+  /** Subqueries in ON that need a row from both sides, so they run for each pair. */
+  pair?: SubPlan[]
 }
 
-/** Runs a subquery for every input row and adds its result as one more column. */
-export interface Apply extends Base {
-  op: 'apply'
-  input: Plan
+/** A subquery inside an expression. Its answer is known as the column `id`. */
+export interface SubPlan {
   sub: Plan
   id: string
   mode: Subquery['mode']
@@ -102,9 +126,15 @@ export interface Apply extends Base {
   arg: Expr | null
   /** What the subquery needs from the current row. */
   outer: { id: string; expr: Expr }[]
+  text: string
+}
+
+/** Runs a subquery for every input row and adds its result as one more column. */
+export interface Apply extends Base, SubPlan {
+  op: 'apply'
+  input: Plan
   /** Run it a single time and remember the answer. Only right when `outer` is empty. */
   once: boolean
-  text: string
 }
 
 export interface Filter extends Base { op: 'filter'; input: Plan; pred: Expr }
@@ -123,10 +153,23 @@ export interface SetOp extends Base { op: 'setOp'; type: 'intersect' | 'except';
 export interface Empty extends Base { op: 'empty'; cols: string[] }
 /** One row with no columns: what a SELECT without FROM reads. */
 export interface Single extends Base { op: 'single' }
+export interface Values extends Base { op: 'values'; cols: string[]; rows: Expr[][] }
+/** WITH RECURSIVE: runs `step` on the newest rows, again and again, until it finds nothing new. */
+export interface Recursive extends Base { op: 'recursive'; base: Plan; step: Plan; cols: string[]; key: string; name: string; distinct: boolean }
+/** The rows the last round of a recursive query produced. */
+export interface Working extends Base { op: 'working'; key: string; name: string; cols: string[] }
+/**
+ * Changes a table. For an insert, each input row is a new row. For an update it's a row number and the new values of
+ * `columns`. For a delete it's just a row number.
+ */
+export interface Write extends Base { op: 'write'; type: 'insert' | 'update' | 'delete'; table: string; input: Plan; columns: string[] }
+
+/** The made-up column a scan can hand on to say which row it read. */
+export const ROW = '#row'
 
 export type Plan =
-  | Scan | IndexScan | Lookup | Join | Apply | Filter | Aggregate | Project | Window
-  | Distinct | Sort | TopN | Limit | Append | SetOp | Empty | Single
+  | Scan | IndexScan | IndexUnion | Lookup | Join | Apply | Filter | Aggregate | Project | Window
+  | Distinct | Sort | TopN | Limit | Append | SetOp | Recursive | Working | Values | Empty | Single | Write
 
 type WithoutUid<T> = T extends unknown ? Omit<T, 'uid'> : never
 
@@ -138,8 +181,8 @@ export function node<T extends WithoutUid<Plan>>(fields: T): T & Base {
 /** The column ids a node produces, in order. Table columns are `alias.column`; computed ones start with `#`. */
 export function schema(p: Plan): string[] {
   switch (p.op) {
-    case 'scan': case 'indexScan': case 'lookup': case 'empty': case 'append': case 'setOp': return p.cols
-    case 'single': return []
+    case 'scan': case 'indexScan': case 'indexUnion': case 'lookup': case 'empty': case 'append': case 'setOp': case 'recursive': case 'working': case 'values': return p.cols
+    case 'single': case 'write': return []
     case 'join': return p.type === 'semi' || p.type === 'anti' ? schema(p.left) : [...schema(p.left), ...schema(p.right)]
     case 'apply': return [...schema(p.input), p.id]
     case 'aggregate': return [...p.keys.map((k) => k.id), ...p.aggs.map((a) => a.id)]
@@ -151,8 +194,10 @@ export function schema(p: Plan): string[] {
 
 export function inputs(p: Plan): Plan[] {
   switch (p.op) {
-    case 'scan': case 'indexScan': case 'lookup': case 'empty': case 'single': return []
-    case 'join': case 'append': case 'setOp': return [p.left, p.right]
+    case 'scan': case 'indexScan': case 'indexUnion': case 'lookup': case 'empty': case 'single': case 'values': case 'working': return []
+    case 'join': return [p.left, p.right, ...(p.pair ?? []).map((s) => s.sub)]
+    case 'append': case 'setOp': return [p.left, p.right]
+    case 'recursive': return [p.base, p.step]
     case 'apply': return [p.input, p.sub]
     default: return [p.input]
   }
@@ -161,8 +206,9 @@ export function inputs(p: Plan): Plan[] {
 /** Rebuild a node with `f` applied to each input. Every rebuilt node gets a fresh uid. */
 export function mapInputs(p: Plan, f: (child: Plan) => Plan): Plan {
   switch (p.op) {
-    case 'scan': case 'indexScan': case 'lookup': case 'empty': case 'single': return node(p)
-    case 'join': return node({ ...p, left: f(p.left), right: f(p.right) })
+    case 'scan': case 'indexScan': case 'indexUnion': case 'lookup': case 'empty': case 'single': case 'values': case 'working': return node(p)
+    case 'join': return node({ ...p, left: f(p.left), right: f(p.right), ...(p.pair && { pair: p.pair.map((s) => ({ ...s, sub: f(s.sub) })) }) })
+    case 'recursive': return node({ ...p, base: f(p.base), step: f(p.step) })
     case 'append': case 'setOp': return node({ ...p, left: f(p.left), right: f(p.right) })
     case 'apply': return node({ ...p, input: f(p.input), sub: f(p.sub) })
     default: return node({ ...p, input: f(p.input) })
@@ -174,15 +220,19 @@ export function mapExprs(p: Plan, f: (e: Expr) => Expr): Plan {
   const maybe = (e: Expr | null) => e && f(e)
   const bound = (b: Bound | undefined) => b && { ...b, value: f(b.value) }
   const keys = (all: SortKey[]) => all.map((k) => ({ ...k, expr: f(k.expr) }))
+  const range = <T extends IndexRange>(r: T): T => ({ ...r, cond: maybe(r.cond), lo: bound(r.lo), hi: bound(r.hi), points: r.points?.map(f) })
+  const uses = <T extends SubPlan>(s: T): T => ({ ...s, arg: maybe(s.arg), outer: s.outer.map((o) => ({ ...o, expr: f(o.expr) })) })
   switch (p.op) {
     case 'scan': return { ...p, filter: maybe(p.filter) }
-    case 'indexScan': return { ...p, cond: maybe(p.cond), filter: maybe(p.filter), lo: bound(p.lo), hi: bound(p.hi), points: p.points?.map(f) }
+    case 'indexScan': return { ...range(p), filter: maybe(p.filter) }
+    case 'indexUnion': return { ...p, ranges: p.ranges.map(range), filter: f(p.filter) }
+    case 'values': return { ...p, rows: p.rows.map((row) => row.map(f)) }
     case 'lookup': return { ...p, key: f(p.key), filter: maybe(p.filter) }
-    case 'join': return { ...p, on: maybe(p.on), residual: maybe(p.residual), keys: p.keys.map((k) => ({ left: f(k.left), right: f(k.right) })) }
-    case 'apply': return { ...p, arg: maybe(p.arg), outer: p.outer.map((o) => ({ ...o, expr: f(o.expr) })) }
+    case 'join': return { ...p, on: maybe(p.on), residual: maybe(p.residual), keys: p.keys.map((k) => ({ left: f(k.left), right: f(k.right) })), ...(p.pair && { pair: p.pair.map(uses) }) }
+    case 'apply': return uses(p)
     case 'filter': return { ...p, pred: f(p.pred) }
     case 'project': return { ...p, items: p.items.map((i) => ({ ...i, expr: f(i.expr) })) }
-    case 'aggregate': return { ...p, keys: p.keys.map((k) => ({ ...k, expr: f(k.expr) })), aggs: p.aggs.map((a) => ({ ...a, arg: maybe(a.arg) })) }
+    case 'aggregate': return { ...p, keys: p.keys.map((k) => ({ ...k, expr: f(k.expr) })), aggs: p.aggs.map((a) => ({ ...a, arg: maybe(a.arg), ...(a.order && { order: keys(a.order) }) })) }
     case 'window': return { ...p, partition: p.partition.map(f), order: keys(p.order), fns: p.fns.map((w) => ({ ...w, args: w.args.map(f) })) }
     case 'sort': return { ...p, keys: keys(p.keys) }
     case 'topN': return { ...p, keys: keys(p.keys) }

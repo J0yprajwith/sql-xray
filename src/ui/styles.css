@@ -64,6 +64,7 @@ main { display: grid; gap: 24px; grid-template-columns: minmax(0, 1fr); }
 .verdict h2 { font-size: clamp(29px, 5.2vw, 46px); line-height: 1.04; text-wrap: balance; }
 .verdict p { margin-top: 8px; font-size: 17px; }
 .verdict b { font-variant-numeric: tabular-nums; }
+.verdict .outcome { padding-inline-start: 12px; border-inline-start: 3px solid var(--red); font-weight: 600; }
 figure { margin: 0; }
 figcaption { margin-bottom: 8px; color: var(--soft); font-size: 14px; }
 .stages { display: flex; align-items: stretch; gap: 3px; height: 136px; }
@@ -78,7 +79,7 @@ figcaption { margin-bottom: 8px; color: var(--soft); font-size: 14px; }
 /* The film */
 .film { display: grid; gap: 22px; padding: 20px 16px; background: var(--film); color: var(--bone); clip-path: polygon(0 0, calc(100% - 26px) 0, 100% 26px, 100% 100%, 0 100%); }
 .film :focus-visible { outline-color: var(--bone); }
-.film.waiting { place-content: center; min-height: 460px; color: var(--film-soft); }
+.film.waiting { place-content: center; text-align: center; font-size: 18px; min-height: 460px; color: var(--film-soft); }
 .reading h2 { font-size: 27px; padding-inline-end: 24px; }
 .reading p, .reading ul { margin-top: 8px; max-width: 62ch; }
 .reading ul { padding-inline-start: 18px; color: var(--film-soft); font-size: 15px; }
@@ -145,6 +146,8 @@ aside { display: grid; gap: 28px; align-content: start; }
 aside p { color: var(--soft); margin-top: -6px; }
 .table h3 { font-size: 17px; margin-bottom: 6px; }
 .table small { font: 400 14px var(--text); color: var(--soft); }
+.plain { min-height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 3px; background: none; text-align: start; }
+.plain:hover { border-color: var(--blue); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chips button { min-height: 36px; padding: 0 11px; border: 1px solid var(--line); border-radius: 18px; background: none; font-size: 14px; }
 .table .chips button { font-family: var(--mono); font-size: 13px; }

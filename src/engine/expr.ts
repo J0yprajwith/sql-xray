@@ -1,4 +1,5 @@
-import type { ColType, Expr, Frame, Row, Value } from './ast.ts'
+import type { ColType, Expr, Frame, OrderItem, Row, Value } from './ast.ts'
+import * as dates from './dates.ts'
 
 export const TRUE: Expr = { kind: 'lit', value: 1, type: 'BOOLEAN' }
 export const FALSE: Expr = { kind: 'lit', value: 0, type: 'BOOLEAN' }
@@ -12,7 +13,8 @@ export function children(e: Expr): Expr[] {
     case 'like': return [e.arg, e.pattern]
     case 'case': return [...e.whens.flatMap((w) => [w.when, w.then]), ...(e.otherwise ? [e.otherwise] : [])]
     case 'func': return e.args
-    case 'agg': case 'sub': return e.arg ? [e.arg] : []
+    case 'agg': return [...(e.arg ? [e.arg] : []), ...(e.order ?? []).map((o) => o.expr)]
+    case 'sub': return e.arg ? [e.arg] : []
     case 'win': return [...e.args, ...e.partition, ...e.order.map((o) => o.expr)]
   }
 }
@@ -27,7 +29,8 @@ export function mapChildren(e: Expr, f: (child: Expr) => Expr): Expr {
     case 'like': return { ...e, arg: f(e.arg), pattern: f(e.pattern) }
     case 'case': return { ...e, whens: e.whens.map((w) => ({ when: f(w.when), then: f(w.then) })), otherwise: e.otherwise && f(e.otherwise) }
     case 'func': return { ...e, args: e.args.map(f) }
-    case 'agg': case 'sub': return { ...e, arg: e.arg && f(e.arg) }
+    case 'agg': return { ...e, arg: e.arg && f(e.arg), ...(e.order && { order: e.order.map((o) => ({ ...o, expr: f(o.expr) })) }) }
+    case 'sub': return { ...e, arg: e.arg && f(e.arg) }
     case 'win': return { ...e, args: e.args.map(f), partition: e.partition.map(f), order: e.order.map((o) => ({ ...o, expr: f(o.expr) })) }
   }
 }
@@ -67,7 +70,7 @@ export function joinAnd(parts: Expr[]): Expr | null {
 
 // ── printing ───────────────────────────────────────────────────────
 
-const LEVEL: Record<string, number> = { OR: 1, AND: 2, '=': 4, '<>': 4, '<': 5, '<=': 5, '>': 5, '>=': 5, '+': 6, '-': 6, '*': 7, '/': 7, '%': 7, '||': 8 }
+const LEVEL: Record<string, number> = { OR: 1, AND: 2, '=': 4, '<>': 4, IS: 4, 'IS NOT': 4, '<': 5, '<=': 5, '>': 5, '>=': 5, '+': 6, '-': 6, '*': 7, '/': 7, '%': 7, '||': 8 }
 
 /** Turn an expression back into SQL. Equal text means equal expressions, so this doubles as a key. */
 export function show(e: Expr, parent = 0): string {
@@ -89,25 +92,31 @@ export function show(e: Expr, parent = 0): string {
     case 'neg': return `-${show(e.arg, 9)}`
     case 'isnull': return wrap(4, `${show(e.arg, 4)} IS ${e.negated ? 'NOT ' : ''}NULL`)
     case 'in': return wrap(4, `${show(e.arg, 4)} ${e.negated ? 'NOT ' : ''}IN (${e.list.map((x) => show(x)).join(', ')})`)
-    case 'like': return wrap(4, `${show(e.arg, 4)} ${e.negated ? 'NOT ' : ''}LIKE ${show(e.pattern, 4)}`)
+    case 'like': return wrap(4, `${show(e.arg, 4)} ${e.negated ? 'NOT ' : ''}LIKE ${show(e.pattern, 4)}${e.escape === undefined ? '' : ` ESCAPE '${e.escape.replace("'", "''")}'`}`)
     case 'case':
       return `CASE ${e.whens.map((w) => `WHEN ${show(w.when)} THEN ${show(w.then)}`).join(' ')}${e.otherwise ? ` ELSE ${show(e.otherwise)}` : ''} END`
     case 'func': return `${e.name}(${e.args.map((a) => show(a)).join(', ')})`
     case 'cast': return `CAST(${show(e.arg)} AS ${e.type})`
-    case 'agg': return `${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${e.arg ? show(e.arg) : '*'})`
+    case 'agg': {
+      const separator = e.separator === undefined || e.separator === ',' ? '' : `, '${e.separator.replaceAll("'", "''")}'`
+      return `${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${e.arg ? show(e.arg) : '*'}${separator}${e.order?.length ? ` ORDER BY ${showOrder(e.order)}` : ''})`
+    }
     case 'outer': return e.id.startsWith('#') ? e.name : e.id
     case 'sub': return e.mode === 'scalar' ? e.text : e.mode === 'exists' ? `EXISTS ${e.text}` : wrap(4, `${show(e.arg!, 4)} IN ${e.text}`)
     case 'win': {
       const args = e.args.length ? e.args.map((a) => show(a)).join(', ') : e.fn === 'COUNT' ? '*' : ''
       const inside = [
         ...(e.partition.length ? [`PARTITION BY ${e.partition.map((p) => show(p)).join(', ')}`] : []),
-        ...(e.order.length ? [`ORDER BY ${e.order.map((o) => show(o.expr) + (o.desc ? ' DESC' : '')).join(', ')}`] : []),
+        ...(e.order.length ? [`ORDER BY ${showOrder(e.order)}`] : []),
         ...(e.frame ? [showFrame(e.frame)] : []),
       ]
       return `${e.fn}(${args}) OVER (${inside.join(' ')})`
     }
   }
 }
+
+export const showOrder = (order: readonly OrderItem[]) =>
+  order.map((o) => show(o.expr) + (o.desc ? ' DESC' : '') + (o.nulls ? ` NULLS ${o.nulls.toUpperCase()}` : '')).join(', ')
 
 export function showFrame(f: Frame) {
   const edge = (e: Frame['start']) =>
@@ -124,6 +133,8 @@ interface Fn {
   run: (args: Value[]) => Value
   /** True when any NULL argument makes the result NULL. */
   strict: boolean
+  /** True when the result can be NULL even if no argument is, as for a date that can't be read. */
+  partial?: boolean
 }
 
 const numeric = (n: number) => (Number.isFinite(n) ? n : null)
@@ -132,6 +143,17 @@ export const FUNCTIONS: Record<string, Fn> = {
   UPPER: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => asciiCase(String(s), true) },
   LOWER: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => asciiCase(String(s), false) },
   LENGTH: { args: ['TEXT'], type: 'INTEGER', strict: true, run: ([s]) => [...String(s)].length },
+  LTRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/^ +/, '') },
+  RTRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/ +$/, '') },
+  INSTR: { args: ['TEXT', 'TEXT'], type: 'INTEGER', strict: true, run: ([s, part]) => instr(String(s), String(part)) },
+  SIGN: { args: ['number'], type: 'INTEGER', strict: true, run: ([n]) => Math.sign(n as number) + 0 },
+  FLOOR: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.floor(n as number) + 0 },
+  CEIL: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.ceil(n as number) + 0 },
+  DATE: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.DATE },
+  TIME: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.TIME },
+  DATETIME: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.DATETIME },
+  STRFTIME: { args: ['TEXT', 'TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.STRFTIME },
+  JULIANDAY: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'REAL', strict: true, partial: true, run: dates.JULIANDAY },
   TRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/^ +| +$/g, '') },
   REPLACE: { args: ['TEXT', 'TEXT', 'TEXT'], type: 'TEXT', strict: true, run: ([s, from, to]) => (from === '' ? s : String(s).replaceAll(String(from), () => String(to))) },
   ABS: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.abs(n as number) },
@@ -142,6 +164,12 @@ export const FUNCTIONS: Record<string, Fn> = {
 /** SQLite only changes the case of ASCII letters. */
 function asciiCase(s: string, upper: boolean) {
   return upper ? s.replace(/[a-z]/g, (c) => c.toUpperCase()) : s.replace(/[A-Z]/g, (c) => c.toLowerCase())
+}
+
+/** Position of the first match, counting from 1, or 0 */
+function instr(s: string, part: string) {
+  const at = s.indexOf(part)
+  return at < 0 ? 0 : [...s.slice(0, at)].length + 1
 }
 
 /** toFixed rounds the exact binary value and sends ties away from zero, which is what SQLite does. */
@@ -225,7 +253,7 @@ export function compile(e: Expr, slots: Map<string, number>, params: Params = NO
         const v = arg(row)
         const p = pattern(row)
         if (v === null || p === null) return null
-        if (p !== text) [text, regex] = [p, likeToRegex(String(p))]
+        if (p !== text) [text, regex] = [p, likeToRegex(String(p), e.escape)]
         return regex.test(String(v)) ? hit : 1 - hit
       }
     }
@@ -241,7 +269,7 @@ export function compile(e: Expr, slots: Map<string, number>, params: Params = NO
       const arg = sub(e.arg)
       return (row) => {
         const v = arg(row)
-        return v === null ? null : e.type === 'TEXT' ? String(v) : e.type === 'INTEGER' ? Math.trunc(v as number) + 0 : v
+        return v === null ? null : castTo(v, e.type, e.arg.type)
       }
     }
     case 'func': {
@@ -253,6 +281,13 @@ export function compile(e: Expr, slots: Map<string, number>, params: Params = NO
             if (v !== null) return v
           }
           return null
+        }
+      }
+      if (e.name === 'MIN' || e.name === 'MAX') {
+        const smaller = e.name === 'MIN'
+        return (row) => {
+          const values = args.map((a) => a(row))
+          return values.includes(null) ? null : values.reduce((a, b) => (b! < a! === smaller && b !== a ? b : a))
         }
       }
       const fn = FUNCTIONS[e.name]
@@ -268,6 +303,13 @@ export function compile(e: Expr, slots: Map<string, number>, params: Params = NO
     }
     case 'agg': case 'win': case 'sub': throw new Error(`"${e.kind}" expressions are computed by their own operators`)
   }
+}
+
+function castTo(v: Exclude<Value, null>, to: ColType, from: ColType): Value {
+  if (to === 'TEXT') return from === 'REAL' && Number.isInteger(v) ? `${v}.0` : String(v)
+  // Text turns into whatever number it starts with, or 0
+  const n = typeof v === 'string' ? Number(/^\s*([+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?)/.exec(v)?.[1] ?? 0) : v
+  return to === 'INTEGER' ? Math.trunc(n) + 0 : n
 }
 
 function compileBinary(e: Extract<Expr, { kind: 'bin' }>, sub: (x: Expr) => Compiled): Compiled {
@@ -295,6 +337,9 @@ function compileBinary(e: Extract<Expr, { kind: 'bin' }>, sub: (x: Expr) => Comp
       return b !== null && b !== 0 ? 1 : a === null || b === null ? null : 0
     }
     case '=': return strict((a, b) => (a === b ? 1 : 0))
+    // IS treats NULL as a value like any other, so it always knows the answer.
+    case 'IS': return (row) => (l(row) === r(row) ? 1 : 0)
+    case 'IS NOT': return (row) => (l(row) !== r(row) ? 1 : 0)
     case '<>': return strict((a, b) => (a !== b ? 1 : 0))
     case '<': return strict((a, b) => (a < b ? 1 : 0))
     case '<=': return strict((a, b) => (a <= b ? 1 : 0))
@@ -309,7 +354,14 @@ function compileBinary(e: Extract<Expr, { kind: 'bin' }>, sub: (x: Expr) => Comp
   }
 }
 
-function likeToRegex(pattern: string) {
-  const body = [...pattern].map((c) => (c === '%' ? '[\\s\\S]*' : c === '_' ? '[\\s\\S]' : c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('')
+function likeToRegex(pattern: string, escape?: string) {
+  const plain = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  let body = ''
+  const chars = [...pattern]
+  for (let i = 0; i < chars.length; i++) {
+    const c = chars[i]
+    if (c === escape && i + 1 < chars.length) body += plain(chars[++i])
+    else body += c === '%' ? '[\\s\\S]*' : c === '_' ? '[\\s\\S]' : plain(c)
+  }
   return new RegExp(`^${body}$`, 'i')
 }

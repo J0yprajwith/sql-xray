@@ -64,6 +64,34 @@ for (const order of [3, 4, 5, 32]) {
   })
 }
 
+for (const order of [3, 4, 5, 32]) {
+  test(`B+ tree of order ${order} stays balanced while entries are deleted`, () => {
+    const next = random(order + 50)
+    const tree = new BPlusTree(order)
+    let entries: [number, number][] = Array.from({ length: 900 }, (_, row) => [Math.floor(next() * 120), row])
+    for (const [key, row] of entries) tree.insert(key, row)
+    while (entries.length) {
+      const [[key, row]] = entries.splice(Math.floor(next() * entries.length), 1)
+      assert.equal(tree.delete(key, row), true)
+      assert.equal(tree.delete(key, row), false, 'an entry can only be deleted once')
+      if (next() < 0.1) {
+        // Put some back, so splits and merges mix.
+        const added: [number, number] = [Math.floor(next() * 120), 1000 + entries.length]
+        if (!entries.some(([k, r]) => k === added[0] && r === added[1])) {
+          tree.insert(...added)
+          entries = [...entries, added]
+        }
+      }
+      if (entries.length % 7 === 0) {
+        assert.deepEqual(check(tree), entries.map(([k]) => k).sort((a, b) => a - b))
+        assert.deepEqual(tree.find(key).sort(), entries.filter(([k]) => k === key).map(([, r]) => r).sort())
+      }
+    }
+    assert.equal(tree.size, 0)
+    assert.equal(tree.height, 1)
+  })
+}
+
 test('B+ tree handles sorted input, text keys and early stops', () => {
   const tree = new BPlusTree(4)
   const words = Array.from({ length: 300 }, (_, i) => `k${String(i).padStart(3, '0')}`)

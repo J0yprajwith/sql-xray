@@ -27,7 +27,7 @@ test('the four-table example does thousands of times less work once optimized', 
 
 test('every example runs, returns rows and never ends up doing more work than it started with', () => {
   for (const { title, trace: a } of traces) {
-    assert.ok(a.rows.length, title)
+    assert.ok(a.kind === 'query' ? a.rows.length : a.change!.rows.length, title)
     assert.ok(last(a).work <= a.steps[0].work, title)
     assert.ok(!last(a).stopped, title)
   }
@@ -46,6 +46,8 @@ test('a LEFT JOIN turns into a JOIN only when NULL-filled rows can never survive
   assert.equal(type('NOT (o.amount > 100)'), 'inner')
   assert.equal(type('o.amount > 100 OR c.id = 1'), 'left')
   assert.equal(type('COALESCE(o.amount, 0) = 0'), 'left')
+  assert.equal(type('o.amount IS NOT 100'), 'left')
+  assert.equal(agrees('SELECT c.id, o.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.amount > 2500 WHERE o.id IS NOT 7').rows.length, 500)
   // NULL AND FALSE is FALSE, so NOT makes it TRUE and the unmatched rows stay.
   assert.equal(type('NOT (o.amount > 100 AND c.id = 1)'), 'left')
 })
@@ -209,6 +211,48 @@ test('what nothing uses is never worked out', () => {
   assert.equal(nodes(a, 'window').length + nodes(a, 'apply').length, 0)
 })
 
+test('OR uses an index for each part, and finds each row once', () => {
+  const a = agrees("SELECT id FROM orders WHERE id = 5 OR (placed_on = '2026-03-01' AND amount > 100) OR id < 8")
+  assert.equal(nodes(a, 'indexUnion')[0].ranges.length, 3)
+  assert.ok(last(a).work < 40)
+  // One part without an index means the whole table has to be read anyway.
+  assert.equal(nodes(agrees("SELECT id FROM orders WHERE id = 5 OR status = 'refunded'"), 'indexUnion').length, 0)
+})
+
+test('the join order can start from the table that is already sorted', () => {
+  const sql = 'SELECT o.id, c.name FROM customers c JOIN orders o ON o.customer_id = c.id JOIN restaurants r ON r.id = o.restaurant_id ORDER BY o.id DESC LIMIT 5'
+  const a = agrees(sql)
+  assert.equal(nodes(a, 'indexScan')[0]?.alias, 'o')
+  assert.ok(last(a).work < 60, `still ${last(a).work}`)
+  assert.deepEqual(a.rows.map((r) => r[0]), [2400, 2399, 2398, 2397, 2396])
+})
+
+test('a subquery in the ON of an outer join runs on the one side it needs, or for each pair if it needs both', () => {
+  const plan = (on: string) => agrees(`SELECT d.id, r.id FROM riders d LEFT JOIN restaurants r ON r.city = d.city AND ${on}`)
+  assert.ok(nodes(plan('r.rating > (SELECT AVG(rating) FROM restaurants)'), 'apply')[0].once)
+  assert.equal(nodes(plan('EXISTS (SELECT 1 FROM orders o WHERE o.rider_id = d.id AND o.restaurant_id = r.id)'), 'join')[0].pair?.length, 1)
+})
+
+test('a recursive query stops when nothing new turns up, or when it has enough', () => {
+  // With a budget, a mistake here shows up as a wrong answer instead of a test that never ends.
+  const rows = (sql: string) => analyze(sql, db, { budget: 1000, advise: false }).rows
+  assert.deepEqual(rows('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 4) SELECT x FROM n'), [[1], [2], [3], [4]])
+  assert.deepEqual(rows('WITH RECURSIVE n(x) AS (SELECT 1 UNION SELECT (x * 2) % 7 FROM n) SELECT x FROM n'), [[1], [2], [4]])
+  assert.deepEqual(rows('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT x FROM n LIMIT 3'), [[1], [2], [3]])
+  assert.ok(analyze('WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT COUNT(*) FROM n', db, { budget: 10_000 }).steps.every((s) => s.stopped), 'one that never ends is stopped')
+})
+
+test('joining on USING shows the shared column once, and never loses it', () => {
+  const names = (sql: string) => query(sql, db).columns.map((c) => c.name).join()
+  assert.equal(names('SELECT * FROM riders JOIN restaurants USING (city)'), 'id,name,city,vehicle,id,name,cuisine,rating')
+  assert.equal(query('SELECT COUNT(*) FROM (SELECT DISTINCT city FROM customers WHERE id < 9) a FULL JOIN (SELECT DISTINCT city FROM riders) b USING (city) WHERE city IS NULL', db).rows[0][0], 0)
+})
+
+test('dates follow the calendar', () => {
+  const [row] = query("SELECT DATE('2026-01-31', '+1 month'), DATE('2024-02-28', '+1 day'), DATE('2026-03-15', 'start of month', '-1 day'), DATE('not a date'), STRFTIME('%W', '2026-01-04')", db).rows
+  assert.deepEqual(row, ['2026-03-03', '2024-02-29', '2026-02-28', null, '00'])
+})
+
 test('IN looks up each value in an index', () => {
   const a = agrees('SELECT id, amount FROM orders WHERE id IN (5, 900, 5, NULL, 99999)')
   assert.equal(nodes(a, 'indexScan')[0].points?.length, 5)
@@ -247,6 +291,7 @@ test('sorting with a heap and sorting everything agree, even on ties', () => {
 })
 
 test('LIMIT stops reading as soon as it has enough rows', () => {
+  assert.deepEqual(query('SELECT id FROM riders ORDER BY id LIMIT 3, 2', db).rows, [[4], [5]])
   const a = run('SELECT id FROM order_items LIMIT 5')
   assert.equal(a.rows.length, 5)
   assert.equal(last(a).work, 5)
@@ -297,7 +342,11 @@ test('mistakes get an explanation and a position', () => {
     ['SELECT id FROM orders WHERE', /The query ends early/, ''],
     ['SELECT id FROM orders WHERE amount >', /The query ends early/, ''],
     ["SELECT id FROM orders WHERE status = 'delivered", /never closed/, "'delivered"],
-    ['DELETE FROM orders', /Only SELECT/, 'DELETE'],
+    ['MERGE INTO orders', /A query starts with SELECT, WITH, INSERT, UPDATE, DELETE, CREATE or DROP/, 'MERGE'],
+    ['SELECT id FROM orders o JOIN riders d USING (name)', /isn't on the left/, 'riders'],
+    ['WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT a.x + b.x FROM n a JOIN n b ON a.x = b.x) SELECT * FROM n', /has to read n exactly once, and this one reads it 2 times/, 'UNION'],
+    ['SELECT SUM(id) OVER (ORDER BY city RANGE 2 PRECEDING) FROM riders', /RANGE with a number needs exactly one ORDER BY column/, 'SUM'],
+    ['SELECT RANK() OVER w FROM riders', /There's no window called w/, null],
     ['SELECT * FROM (SELECT 1)', /Expected a name for this subquery/, ''],
     ['SELECT 1 UNION SELECT 1, 2', /UNION needs the same number of columns on both sides, but the first has 1 and the second has 2/, 'UNION'],
     ['SELECT id FROM orders ORDER BY id UNION SELECT id FROM riders', /ORDER BY and LIMIT go at the very end/, 'UNION'],
@@ -309,7 +358,6 @@ test('mistakes get an explanation and a position', () => {
     ['SELECT ROW_NUMBER() OVER () FROM orders', /needs an ORDER BY inside OVER/, 'ROW_NUMBER'],
     ['SELECT city, (SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id) FROM customers c GROUP BY city', /c\.id, which has many values per group/, '(SELECT'],
     ['WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a', /WITH defines a twice/, null],
-    ['SELECT c.id FROM customers c LEFT JOIN orders o ON o.id = (SELECT 1)', /in the ON of a LEFT JOIN/, 'orders'],
     ['SELECT SUM(name) FROM customers', /SUM needs numbers/, 'SUM'],
     ['SELECT NAMEOF(id) FROM customers', /no function called NAMEOF/, 'NAMEOF'],
     ['SELECT id FROM customers ORDER BY 4', /ORDER BY 4 points past the end/, null],

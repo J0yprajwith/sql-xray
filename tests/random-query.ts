@@ -54,6 +54,7 @@ export function randomQuery(next: () => number): RandomQuery {
   const pick = <T>(list: readonly T[]) => list[Math.floor(next() * list.length)]
   const chance = (p: number) => next() < p
   let aliases = 0
+  let recursive = false
   const fresh = (prefix: string) => `${prefix}${aliases++}`
 
   const base = (table: string): Source => ({ alias: fresh('t'), table, ...TABLES[table] })
@@ -78,7 +79,9 @@ export function randomQuery(next: () => number): RandomQuery {
     if (r < 0.88) return `${whole(scope)} ${pick(['/', '%'])} ${pick(['2', '3', '7', '0'])}`
     if (r < 0.91) return `ABS(${number(depth - 1, scope)})`
     if (r < 0.94) return `LENGTH(${text(0, scope)})`
-    if (r < 0.96) return `NULLIF(${whole(scope)}, ${int(0, 3)})`
+    if (r < 0.95) return `NULLIF(${whole(scope)}, ${int(0, 3)})`
+    if (r < 0.965) return `${pick(['MIN', 'MAX'])}(${whole(scope)}, ${number(depth - 1, scope)})`
+    if (r < 0.97) return pick([`CAST(${text(0, scope)} AS INTEGER)`, `INSTR(${text(0, scope)}, 'a')`, `SIGN(${number(0, scope)})`, `FLOOR(${number(0, scope)})`])
     if (r < 0.98) return `-${whole(scope)}`
     return `CASE WHEN ${predicate(depth - 1, scope)} THEN ${whole(scope)} ELSE ${pick(['0', 'NULL', '1'])} END`
   }
@@ -88,7 +91,8 @@ export function randomQuery(next: () => number): RandomQuery {
     if (depth <= 0 || r < 0.6) return col
     if (r < 0.72) return `${pick(['UPPER', 'LOWER', 'TRIM'])}(${col})`
     if (r < 0.88) return `SUBSTR(${col}, ${pick(['1, 4', '1, 7', '-3', '2, 2', '0, 3'])})`
-    if (r < 0.92) return `REPLACE(${col}, 'a', 'o')`
+    if (r < 0.9) return `REPLACE(${col}, 'a', 'o')`
+    if (r < 0.92) return pick([`DATE(${col}, '+1 month')`, `STRFTIME('%Y-%W', ${col})`, `DATE(${col}, 'start of month', '-1 day')`, `CAST(${whole(scope)} AS TEXT)`])
     if (r < 0.95) return `IFNULL(${col}, 'none')`
     return `${col} || '-' || ${whole(scope)}`
   }
@@ -115,6 +119,7 @@ export function randomQuery(next: () => number): RandomQuery {
     if (r < 0.75) return `${whole(scope)} ${chance(0.2) ? 'NOT ' : ''}IN (${int(1, 9)}, ${int(1, 30)}, ${int(1, 60)}${chance(0.15) ? ', NULL' : ''})`
     if (r < 0.8 && col) return `${col} ${chance(0.3) ? 'NOT ' : ''}LIKE '${pick(['%a%', 'A%', '%i', '_e%', 'biryani', '2026-0%'])}'`
     if (r < 0.85) return `${chance(0.5) || !col ? whole(scope) : col} IS ${chance(0.5) ? 'NOT ' : ''}NULL`
+    if (r < 0.86) return `${whole(scope)} IS ${pick(['', 'NOT ', 'DISTINCT FROM ', 'NOT DISTINCT FROM '])}${pick([whole(scope), '5', 'NULL'])}`
     if (r < 0.87) return pick(['1 = 1', '1 = 0', 'NULL = 1', '2 * 3 > 5'])
     if (r < 0.9) return `${pick([5, 100, 400])} ${compare} ${whole(scope)}`
     if (r < 0.93) return `COALESCE(${whole(scope)}, 0) ${compare} ${int(0, 40)}`
@@ -182,6 +187,8 @@ export function randomQuery(next: () => number): RandomQuery {
   /** A subquery in FROM: a small SELECT, sometimes with DISTINCT, LIMIT or UNION around it. */
   function derived(nest: number): { source: Source; sql: string } {
     const alias = fresh('t')
+    if (chance(0.12)) return { source: { alias, ints: ['column1'], reals: ['column3'], texts: ['column2'] }, sql: `VALUES (1, 'Mumbai', 2.5), (${int(2, 9)}, NULL, -1), (NULL, 'bike', ${int(1, 99)})` }
+    if (chance(0.14)) return { source: { alias, ints: ['c0', 'c1'], reals: [], texts: ['c2'] }, sql: loop() }
     let { sql, kinds } = body(nest, 2)
     if (chance(0.2)) {
       const other = body(0, 1, kinds)
@@ -194,7 +201,20 @@ export function randomQuery(next: () => number): RandomQuery {
   }
 
   const commons: string[] = []
-  function from(nest: number, most: number): { sql: string; scope: Source[] } {
+  /** A recursive query that's sure to end: a counter, sometimes walking along a table as it goes. */
+  function loop(): string {
+    const name = fresh('w')
+    const end = int(2, 8)
+    const all = chance(0.6) ? ' ALL' : ''
+    const step = chance(0.5)
+      ? `SELECT c0 + 1, c1 * 2 - 1, c2 || 'x' FROM ${name} WHERE c0 < ${end}`
+      : `SELECT r.c0 + 1, o.amount, ${pick(['o.status', 'r.c2'])} FROM ${name} r ${pick(['JOIN', 'LEFT JOIN'])} orders o ON o.id = r.c0 * ${int(1, 5)} WHERE r.c0 < ${end}`
+    commons.push(`${name}(c0, c1, c2) AS (SELECT ${int(0, 2)}, ${int(1, 5)}, 'a' UNION${all} ${step})`)
+    recursive = true
+    return `SELECT c0, c1, c2 FROM ${name}`
+  }
+  /** `merged` lists columns joined with USING, which can be used without a table name. */
+  function from(nest: number, most: number): { sql: string; scope: Source[]; merged: string[] } {
     const scope: Source[] = []
     const add = (): { sql: string; source: Source } => {
       if (nest > 0 && chance(0.18)) {
@@ -209,6 +229,7 @@ export function randomQuery(next: () => number): RandomQuery {
       const source = base(pick(Object.keys(TABLES)))
       return { sql: `${source.table} ${source.alias}`, source }
     }
+    const merged = new Set<string>()
     const first = add()
     scope.push(first.source)
     let sql = first.sql
@@ -229,7 +250,16 @@ export function randomQuery(next: () => number): RandomQuery {
         link = `${whole(scope)} = ${whole([added.source])}`
       }
       scope.push(added.source)
-      const extra = chance(0.25) ? ` AND ${predicate(1, chance(0.5) ? [added.source] : scope)}` : ''
+      const extra = chance(0.25) ? ` AND ${predicate(1, chance(0.5) ? [added.source] : scope, chance(0.4) ? Math.min(1, nest) : 0)}` : ''
+      // USING only when the column is on both sides exactly once, as SQL requires
+      const names = (s: Source) => [...s.ints, ...s.reals, ...s.texts]
+      const both = !scope.every((s) => s.table) ? [] : names(added.source).filter((c) => scope.slice(0, -1).filter((s) => names(s).includes(c)).length === 1)
+      if (both.length && !merged.size && chance(0.15)) {
+        const column = pick(both)
+        merged.add(column)
+        sql += ` ${pick(['', 'LEFT ', 'RIGHT ', 'FULL '])}JOIN ${added.sql} USING (${column})`
+        continue
+      }
       if (style < 0.22) sql += ` LEFT JOIN ${added.sql} ON ${link}${extra}`
       else if (style < 0.3) sql += ` RIGHT JOIN ${added.sql} ON ${link}${extra}`
       else if (style < 0.38) sql += ` FULL JOIN ${added.sql} ON ${link}${extra}`
@@ -237,39 +267,50 @@ export function randomQuery(next: () => number): RandomQuery {
       else if (style < 0.47) sql += ` JOIN ${added.sql} ON ${predicate(0, scope)}`
       else sql += ` JOIN ${added.sql} ON ${link}${extra}`
     }
-    return { sql, scope }
+    // A later table with the same column makes the plain name ambiguous again.
+    const plain = [...merged].filter((c) => scope.filter((s) => [...s.ints, ...s.reals, ...s.texts].includes(c)).length === 2)
+    return { sql, scope, merged: plain }
   }
 
   // ── SELECT ───────────────────────────────────────────────────────
 
-  function window(partition: string, total: string, some: string, value: string): string {
+  function window(partition: string, total: string, some: string, value: string, numeric: string): string {
     const by = chance(0.6) ? `PARTITION BY ${partition} ` : ''
     // Functions that tell tied rows apart need an order without ties, or two right answers could differ.
-    const exactly = pick(['ROW_NUMBER()', `LAG(${value})`, `LEAD(${value}, 2, 0)`, 'NTILE(3)', `FIRST_VALUE(${value})`, `LAST_VALUE(${value})`, 'SUM', 'AVG', 'MIN', 'COUNT'])
+    const exactly = pick(['ROW_NUMBER()', `LAG(${value})`, `LEAD(${value}, 2, 0)`, 'NTILE(3)', `FIRST_VALUE(${value})`, `LAST_VALUE(${value})`, `NTH_VALUE(${value}, 2)`, 'SUM', 'AVG', 'MIN', 'COUNT'])
     if (chance(0.5)) {
       if (exactly.includes('(')) return `${exactly} OVER (${by}ORDER BY ${total})`
-      const frame = pick(['ROWS BETWEEN 2 PRECEDING AND CURRENT ROW', 'ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING', 'ROWS UNBOUNDED PRECEDING', 'ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING', 'ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING'])
+      const frame = pick(['ROWS BETWEEN 2 PRECEDING AND CURRENT ROW', 'ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING', 'ROWS UNBOUNDED PRECEDING', 'ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING', 'ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING', 'GROUPS BETWEEN 1 PRECEDING AND 2 FOLLOWING'])
       return `${exactly}(${value}) OVER (${by}ORDER BY ${total} ${frame})`
     }
-    const order = `ORDER BY ${some}${chance(0.4) ? ' DESC' : ''}`
+    const order = `ORDER BY ${some}${chance(0.4) ? ' DESC' : ''}${chance(0.15) ? pick([' NULLS FIRST', ' NULLS LAST']) : ''}`
+    if (chance(0.3)) {
+      const edges = pick(['BETWEEN 5 PRECEDING AND 3 FOLLOWING', 'BETWEEN 40 PRECEDING AND 10 PRECEDING', 'BETWEEN 1.5 FOLLOWING AND 30 FOLLOWING', 'BETWEEN UNBOUNDED PRECEDING AND 2 FOLLOWING', 'BETWEEN CURRENT ROW AND 100 FOLLOWING'])
+      return `${pick(['SUM', 'COUNT', 'MAX'])}(${value}) OVER (${by}ORDER BY ${numeric}${chance(0.4) ? ' DESC' : ''} RANGE ${edges})`
+    }
+    if (chance(0.25)) return pick([`SUM(${value}) OVER (${by}${order} GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)`, `COUNT(*) OVER (${by}${order} GROUPS BETWEEN 2 PRECEDING AND 1 PRECEDING)`, `PERCENT_RANK() OVER (${by}${order})`, `CUME_DIST() OVER (${by}${order})`])
     return pick([`RANK() OVER (${by}${order})`, `DENSE_RANK() OVER (${by}${order})`, `SUM(${value}) OVER (${by}${order})`, `COUNT(*) OVER (${by}${order})`, `MAX(${value}) OVER (${by})`, `SUM(${value}) OVER (${by})`])
   }
 
   /** One SELECT. `wanted` fixes the kinds of its columns, for the second half of a UNION. */
   function body(nest: number, most: number, wanted?: string): Body {
-    const { sql: tables, scope } = from(nest, most)
+    const { sql: tables, scope, merged } = from(nest, most)
+    const plain = { i: merged.filter((c) => !(c in TEXT_VALUES) && c !== 'rating'), t: merged.filter((c) => c in TEXT_VALUES) }
     const where = chance(0.7) ? ` WHERE ${predicate(2, scope, nest)}` : ''
     const items: string[] = []
     let kinds = ''
     let group = ''
     let having = ''
-    const make: Record<string, (depth: number) => string> = { i: () => whole(scope), r: (d) => number(d, scope, nest), t: (d) => text(d, scope), b: () => predicate(0, scope, nest) }
+    const make: Record<string, (depth: number) => string> = { i: () => (plain.i.length && chance(0.4) ? pick(plain.i) : whole(scope)), r: (d) => number(d, scope, nest), t: (d) => (plain.t.length && chance(0.4) ? pick(plain.t) : text(d, scope)), b: () => predicate(0, scope, nest) }
 
     if (chance(0.35)) {
       const aggregates: Record<string, () => string> = {
-        i: () => pick(['COUNT(*)', `COUNT(${chance(0.5) ? 'DISTINCT ' : ''}${chance(0.5) ? whole(scope) : text(0, scope)})`, `MAX(${whole(scope)})`, `SUM(${chance(0.2) ? 'DISTINCT ' : ''}${whole(scope)})`]),
+        i: () => pick(['COUNT(*)', `COUNT(${chance(0.5) ? 'DISTINCT ' : ''}${chance(0.5) ? whole(scope) : text(0, scope)})`, `MAX(${whole(scope)})`, `SUM(${chance(0.2) ? 'DISTINCT ' : ''}${whole(scope)})`, `COUNT(*) FILTER (WHERE ${predicate(0, scope)})`, `SUM(${whole(scope)}) FILTER (WHERE ${predicate(0, scope)})`]),
         r: () => `${pick(['SUM', 'AVG', 'MIN', 'MAX'])}(${number(1, scope)})`,
-        t: () => `${pick(['MIN', 'MAX'])}(${text(0, scope)})`,
+        t: () => {
+          const col = text(0, scope)
+          return chance(0.25) ? `GROUP_CONCAT(${col}, ${pick(["', '", "'-'"])} ORDER BY ${col}${chance(0.5) ? ' DESC' : ''})` : `${pick(['MIN', 'MAX'])}(${col})`
+        },
         b: () => `COUNT(*) > ${int(1, 5)}`,
       }
       const shape = wanted ?? Array.from({ length: int(1, 4) }, () => pick(['i', 'i', 'r', 't'])).join('')
@@ -291,9 +332,9 @@ export function randomQuery(next: () => number): RandomQuery {
       else if (chance(0.3)) {
         having = kept && chance(0.4) ? ` HAVING ${kept} IS NOT NULL` : ` HAVING COUNT(*) ${pick(['>', '<', '>='])} ${int(1, 6)}`
       }
-      if (having && !items.some((x) => /^(COUNT|SUM|AVG|MIN|MAX)\(/.test(x)) && !group) having = ''
+      if (having && !items.some((x) => /^(COUNT|SUM|AVG|MIN|MAX|GROUP_CONCAT)\(/.test(x)) && !group) having = ''
       if (!wanted && usable.length && chance(0.2)) {
-        items.push(window(pick(usable), usable.join(', '), pick(['COUNT(*)', ...usable]), 'COUNT(*)'))
+        items.push(window(pick(usable), usable.join(', '), pick(['COUNT(*)', ...usable]), 'COUNT(*)', 'COUNT(*)'))
         kinds += 'r'
       }
     } else {
@@ -304,7 +345,7 @@ export function randomQuery(next: () => number): RandomQuery {
       }
       // With every table's id in the order, the only rows that can tie are identical ones.
       if (!wanted && scope.every((s) => s.table) && chance(0.22)) {
-        items.push(window(text(0, scope), scope.map((s) => `${s.alias}.id`).join(', '), chance(0.5) ? whole(scope) : text(0, scope), whole(scope)))
+        items.push(window(text(0, scope), scope.map((s) => `${s.alias}.id`).join(', '), chance(0.5) ? whole(scope) : text(0, scope), whole(scope), whole(scope)))
         kinds += 'r'
       }
     }
@@ -319,7 +360,7 @@ export function randomQuery(next: () => number): RandomQuery {
     const { sql: tables, scope } = from(1, 3)
     const by = chance(0.6) ? whole(scope) : (column('texts', scope) ?? whole(scope))
     const extra = chance(0.6) ? ` WHERE ${predicate(1, scope, 1)}` : ''
-    const all = `${commons.length ? `WITH ${commons.join(', ')} ` : ''}SELECT ${by} AS c0, ${text(0, scope)} AS c1 FROM ${tables}${extra}`
+    const all = `${commons.length ? `WITH ${recursive ? 'RECURSIVE ' : ''}${commons.join(', ')} ` : ''}SELECT ${by} AS c0, ${text(0, scope)} AS c1 FROM ${tables}${extra}`
     const sorted = `${all} ORDER BY c0${chance(0.5) ? ' DESC' : ''}`
     const cut = chance(0.7)
     return { sql: cut ? `${sorted} LIMIT ${int(1, 8)}${chance(0.3) ? ` OFFSET ${int(1, 5)}` : ''}` : sorted, sortedBy: [0], exact: false, unlimited: cut ? all : null }
@@ -329,10 +370,10 @@ export function randomQuery(next: () => number): RandomQuery {
   if (chance(0.12)) {
     for (let n = int(1, 2); n > 0; n--) sql += ` ${pick(['UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT'])} ${body(0, 2, kinds).sql}`
   }
-  if (commons.length) sql = `WITH ${commons.join(', ')} ${sql}`
+  if (commons.length) sql = `WITH ${recursive ? 'RECURSIVE ' : ''}${commons.join(', ')} ${sql}`
 
   const columns = [...kinds].map((_, i) => i)
-  const directions = columns.map(() => (chance(0.4) ? ' DESC' : ''))
+  const directions = columns.map(() => (chance(0.4) ? ' DESC' : '') + (chance(0.12) ? pick([' NULLS FIRST', ' NULLS LAST']) : ''))
   const order = (positions: number[]) => ` ORDER BY ${positions.map((i) => (chance(0.5) ? `c${i}` : String(i + 1)) + directions[i]).join(', ')}`
   const positions = columns.sort(() => next() - 0.5)
   const limit = () => ` LIMIT ${pick([0, 1, 3, 10, 50])}${chance(0.3) ? ` OFFSET ${int(0, 12)}` : ''}`

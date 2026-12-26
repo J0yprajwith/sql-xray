@@ -1,5 +1,5 @@
 export interface Example {
-  group: 'Joins' | 'Subqueries' | 'Indexes' | 'Groups and windows'
+  group: 'Joins' | 'Subqueries' | 'Indexes' | 'Groups and windows' | 'Changing data'
   title: string
   sql: string
 }
@@ -110,6 +110,20 @@ ORDER BY placed_on`,
   },
   {
     group: 'Groups and windows',
+    title: 'Refunds on every day of a week, zeros included',
+    sql: `WITH RECURSIVE days(day) AS (
+  VALUES ('2026-12-14')
+  UNION ALL
+  SELECT DATE(day, '+1 day') FROM days WHERE day < '2026-12-20'
+)
+SELECT day, COUNT(o.id) AS refunds, TOTAL(o.amount) AS amount
+FROM days
+LEFT JOIN orders o ON o.placed_on = day AND o.status = 'refunded'
+GROUP BY day
+ORDER BY day`,
+  },
+  {
+    group: 'Groups and windows',
     title: 'Revenue by cuisine',
     sql: `SELECT r.cuisine,
        COUNT(*) AS orders,
@@ -145,6 +159,14 @@ LIMIT 10`,
   },
   {
     group: 'Indexes',
+    title: 'Two indexes for one OR',
+    sql: `SELECT id, placed_on, status, amount
+FROM orders
+WHERE placed_on = '2026-07-01' OR id IN (12, 1200, 2399)
+ORDER BY id`,
+  },
+  {
+    group: 'Indexes',
     title: 'One week, using an index',
     sql: `SELECT placed_on, COUNT(*) AS orders, SUM(amount) AS revenue
 FROM orders
@@ -160,5 +182,20 @@ FROM orders
 WHERE SUBSTR(placed_on, 1, 7) = '2026-03'
 GROUP BY status
 ORDER BY orders DESC`,
+  },
+  {
+    group: 'Changing data',
+    title: 'Refund old cancelled orders',
+    sql: `UPDATE orders
+SET status = 'refunded'
+WHERE status = 'cancelled' AND placed_on < '2026-03-01'`,
+  },
+  {
+    group: 'Changing data',
+    title: 'Delete the orders of one city',
+    sql: `DELETE FROM orders
+WHERE customer_id IN (
+  SELECT id FROM customers WHERE city = 'Kolkata'
+)`,
   },
 ]

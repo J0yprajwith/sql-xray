@@ -1,12 +1,12 @@
 import type { Estimate } from '../engine/estimate.ts'
 import type { NodeStats } from '../engine/executor.ts'
-import { show, splitAnd } from '../engine/expr.ts'
-import type { Join, Plan, SortKey } from '../engine/plan.ts'
+import { show, showOrder, splitAnd } from '../engine/expr.ts'
+import { ROW } from '../engine/plan.ts'
+import type { Join, Plan } from '../engine/plan.ts'
 
 export const count = (n: number) => Math.round(n).toLocaleString('en-US')
 export const rows = (n: number) => `${count(n)} row${Math.round(n) === 1 ? '' : 's'}`
 
-const sortText = (keys: SortKey[]) => keys.map((k) => show(k.expr) + (k.desc ? ' DESC' : '')).join(', ')
 const named = (p: { table: string; alias: string }) => (p.alias === p.table ? p.table : `${p.table} ${p.alias}`)
 const JOIN_NAME: Record<Join['algo'], string> = { nested: 'nested loop', hash: 'hash join', index: 'index join' }
 const JOIN_TYPE: Record<Join['type'], string> = { inner: '', left: 'left ', full: 'full ', semi: 'semi ', anti: 'anti ' }
@@ -16,6 +16,11 @@ export function title(p: Plan): string {
   switch (p.op) {
     case 'scan': return `Read ${named(p)}`
     case 'indexScan': return `Index scan ${named(p)}`
+    case 'indexUnion': return `Index scans ${named(p)}`
+    case 'values': return 'Listed values'
+    case 'recursive': return `Repeat ${p.name}`
+    case 'working': return `Last round of ${p.name}`
+    case 'write': return `${{ insert: 'Add to', update: 'Change', delete: 'Delete from' }[p.type]} ${p.table}`
     case 'lookup': return `Look up ${named(p)}`
     case 'join': return capital(JOIN_TYPE[p.type] + JOIN_NAME[p.algo])
     case 'apply': return p.once ? 'Subquery, run once' : 'Subquery per row'
@@ -39,6 +44,11 @@ export function detail(p: Plan): string {
   switch (p.op) {
     case 'scan': return p.filter ? show(p.filter) : 'every row'
     case 'indexScan': return [...splitAnd(p.cond), ...splitAnd(p.filter)].map((e) => show(e)).join(' AND ') || `in ${p.column} order`
+    case 'indexUnion': return show(p.filter)
+    case 'values': return `${p.rows.length} row${p.rows.length === 1 ? '' : 's'}`
+    case 'recursive': return 'until nothing new turns up'
+    case 'working': return 'newest rows only'
+    case 'write': return p.type === 'delete' ? 'rows and index entries' : p.columns.join(', ')
     case 'lookup': return [`${p.alias}.${p.column} = ${show(p.key)}`, ...splitAnd(p.filter).map((e) => show(e))].join(' AND ')
     case 'join': return p.on ? show(p.on) : 'every pair'
     case 'apply': return p.mode === 'scalar' ? p.text : `${p.mode === 'in' ? `${show(p.arg!)} IN` : 'EXISTS'} ${p.text}`
@@ -48,9 +58,9 @@ export function detail(p: Plan): string {
     case 'single': return ''
     case 'filter': return show(p.pred)
     case 'aggregate': return [...p.keys.map((k) => show(k.expr)), ...p.aggs.map((a) => a.text)].join(', ')
-    case 'project': return p.items.map((i) => i.name).join(', ')
+    case 'project': return p.items.map((i) => (i.name === ROW ? 'row number' : i.name)).join(', ')
     case 'distinct': return 'on every column'
-    case 'sort': case 'topN': return sortText(p.keys)
+    case 'sort': case 'topN': return showOrder(p.keys)
     case 'limit': return p.offset ? `skip ${p.offset}, then take ${p.limit}` : ''
     case 'empty': return 'no row can match'
   }
@@ -65,6 +75,14 @@ export function explain(p: Plan): string {
       if (p.points) return `Walks down the B+ tree on ${p.table}.${p.column} once for each value in the list. Other rows are never read.`
       if (!p.cond) return `Reads ${p.table} through the B+ tree on ${p.column}, from the ${p.reverse ? 'largest' : 'smallest'} value ${p.reverse ? 'down' : 'up'}, so the rows come out sorted.`
       return `Walks down the B+ tree on ${p.table}.${p.column} to the ${p.reverse ? 'last' : 'first'} match, then follows the leaves ${p.reverse ? 'backwards ' : ''}until the condition stops being true. Other rows are never read.`
+    case 'indexUnion':
+      return 'Looks up each part of the OR in its own index and puts the results together, leaving out rows it has already found.'
+    case 'values': return 'Rows written out in the query itself.'
+    case 'recursive':
+      return `Runs the first input once, then the second input again and again. Each round only sees the rows the round before it found, and it ends when a round finds nothing${p.distinct ? ' new' : ''}.`
+    case 'working': return `The rows of ${p.name} that the last round found.`
+    case 'write':
+      return `${{ insert: 'Adds each row', update: 'Writes the new values', delete: 'Removes each row' }[p.type]}, and keeps every index on ${p.table} in step. Each index entry that comes or goes costs a walk down its tree, which is why more indexes make changes slower.`
     case 'lookup':
       return `Runs once for every row coming in from the other side of the join. Each time, it walks the B+ tree on ${p.table}.${p.column} straight to the matching rows.`
     case 'join': {

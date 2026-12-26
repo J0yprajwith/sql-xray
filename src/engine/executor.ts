@@ -1,10 +1,10 @@
 import { AggState } from './aggregate.ts'
 import type { Expr, Row, Value } from './ast.ts'
-import type { Catalog, Table } from './catalog.ts'
-import { compile } from './expr.ts'
+import type { Catalog, Change, Table } from './catalog.ts'
+import { columnsOf, compile, joinAnd, splitAnd } from './expr.ts'
 import type { Compiled, Params } from './expr.ts'
 import { inputs, schema } from './plan.ts'
-import type { Apply, Join, Lookup, Plan, SortKey } from './plan.ts'
+import type { Apply, IndexRange, Join, Lookup, Plan, Recursive, SortKey, SubPlan, Write } from './plan.ts'
 import { computeWindows } from './window.ts'
 
 /** What one operator did while the query ran. */
@@ -22,6 +22,8 @@ export interface Execution {
   /** Values handed between operators: rows × columns, summed over the plan. */
   moved: number
   stats: Map<number, NodeStats>
+  /** What an INSERT, UPDATE or DELETE wants to do. The tables themselves are untouched. */
+  change: Change | null
 }
 
 export class BudgetError extends Error {
@@ -48,6 +50,9 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
   const totals = { work: 0 }
   const rows: Row[] = []
   const params: Params = new Map()
+  /** The newest rows of each recursive query that is running. */
+  const working = new Map<string, Row[]>()
+  let change: Change | null = null
   const code: Compile = (e, slots) => compile(e, slots, params)
 
   /** Counts work for one node and stops a query that has run too long. A node inside a subquery adds up all its runs. */
@@ -75,35 +80,59 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
 
       case 'scan': {
         const read = reader(p, tableOf(catalog, p.table), code)
-        for (const row of read.rows) {
+        for (let id = 0; id < read.rows.length; id++) {
+          const row = read.rows[id]
+          if (!row) continue // deleted
           work(1)
-          if (read.matches(row) && !emit(read.project(row))) return
+          if (read.matches(row) && !emit(read.project(row, id))) return
         }
         return
       }
 
       case 'indexScan': {
         const read = reader(p, tableOf(catalog, p.table), code)
-        const tree = catalog.findIndex(p.table, p.column)!.tree
-        const constant = (e: Expr) => code(e, new Map())([])
         let open = true
         const visit = (id: number) => {
           work(1)
-          const row = read.rows[id]
-          return (open = read.matches(row) ? emit(read.project(row)) : true)
+          const row = read.rows[id]!
+          return (open = read.matches(row) ? emit(read.project(row, id)) : true)
         }
-        const scan = (p.reverse ? tree.scanBack : tree.scan).bind(tree)
-        if (p.points) {
-          const values = [...new Set(p.points.map(constant))].filter((v) => v !== null).sort((a, b) => compareValues(a, b) * (p.reverse ? -1 : 1))
-          for (const v of values) if (open) work(scan({ lo: v, hi: v }, visit))
-          return
-        }
-        const lo = p.lo && constant(p.lo.value)
-        const hi = p.hi && constant(p.hi.value)
-        if (lo === null || hi === null) return // nothing compares equal to NULL
-        work(scan({ lo, hi, loOpen: p.lo?.open, hiOpen: p.hi?.open }, visit))
+        readRange(p.table, p, p.reverse, visit, work, () => open)
         return
       }
+
+      case 'indexUnion': {
+        const read = reader(p, tableOf(catalog, p.table), code)
+        const seen = new Set<number>()
+        let open = true
+        for (const range of p.ranges) {
+          if (!open) return
+          readRange(p.table, range, false, (id) => {
+            work(1)
+            if (seen.has(id)) return true
+            seen.add(id)
+            const row = read.rows[id]!
+            return (open = read.matches(row) ? emit(read.project(row, id)) : true)
+          }, work, () => open)
+        }
+        return
+      }
+
+      case 'values': {
+        for (const row of p.rows) if (!emit(row.map((e) => code(e, new Map())([])))) return
+        return
+      }
+
+      case 'working': {
+        for (const row of working.get(p.key)!) {
+          work(1)
+          if (!emit(row)) return
+        }
+        return
+      }
+
+      case 'recursive': return recursive(p, emit, work)
+      case 'write': return write(p, own, work)
 
       case 'lookup': throw new Error('A lookup only runs inside an index join')
 
@@ -162,7 +191,12 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
           let end = start + 1
           while (end < sorted.length && partition.compare(sorted[start].group, sorted[end].group) === 0) end++
           const group = sorted.slice(start, end)
-          const values = computeWindows(group.map((s) => s.place.row), (i) => order.compare(group[i - 1].place, group[i].place) === 0, windows, work)
+          const values = computeWindows({
+            rows: group.map((s) => s.place.row),
+            tied: (i) => order.compare(group[i - 1].place, group[i].place) === 0,
+            key: (i) => group[i].place.keys[0],
+            desc: !!p.order[0]?.desc,
+          }, windows, work)
           for (let i = 0; i < group.length; i++) if (!emit([...group[i].place.row, ...values.map((v) => v[i])])) return
           start = end
         }
@@ -178,15 +212,16 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
         const slots = slotsOf(p.input)
         const keys = p.keys.map((k) => code(k.expr, slots))
         const args = p.aggs.map((a) => (a.arg ? code(a.arg, slots) : null))
+        const sorts = p.aggs.map((a) => (a.order?.length ? sorter(a.order, slots, code) : null))
         const groups = new Map<Value, { key: Value[]; states: AggState[] }>()
-        const start = () => p.aggs.map((a) => new AggState(a.fn, a.distinct))
+        const start = () => p.aggs.map((a, i) => new AggState(a.fn, { distinct: a.distinct, separator: a.separator, order: sorts[i]?.compareKeys }))
         run(p.input, (row) => {
           work(1)
           const key = keys.map((f) => f(row))
           const hash = hashKey(key)
           let group = groups.get(hash)
           if (!group) groups.set(hash, (group = { key, states: start() }))
-          group.states.forEach((s, i) => s.add(args[i] ? args[i](row) : 1))
+          group.states.forEach((s, i) => s.add(args[i] ? args[i](row) : 1, sorts[i]?.decorate(row, 0).keys))
           return true
         })
         // Without GROUP BY there is always exactly one group, even over zero rows.
@@ -255,9 +290,78 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     return out
   }
 
+  /** Read the rows an index has for a range, or for a list of values. */
+  const readRange = (table: string, range: IndexRange, reverse: boolean, visit: (id: number) => boolean, work: Work, open: () => boolean) => {
+    const { tree } = catalog.findIndex(table, range.column)!
+    const constant = (e: Expr) => code(e, new Map())([])
+    const scan = (reverse ? tree.scanBack : tree.scan).bind(tree)
+    if (range.points) {
+      const values = [...new Set(range.points.map(constant))].filter((v) => v !== null).sort((a, b) => compareValues(a, b) * (reverse ? -1 : 1))
+      for (const v of values) if (open()) work(scan({ lo: v, hi: v }, visit))
+      return
+    }
+    const lo = range.lo && constant(range.lo.value)
+    const hi = range.hi && constant(range.hi.value)
+    if (lo === null || hi === null) return // nothing compares equal to NULL
+    work(scan({ lo, hi, loOpen: range.lo?.open, hiOpen: range.hi?.open }, visit))
+  }
+
+  const recursive = (p: Recursive, emit: Sink, work: Work) => {
+    const seen = p.distinct ? new Set<Value>() : null
+    let next: Row[] = []
+    let open = true
+    const take: Sink = (row) => {
+      work(1)
+      if (seen) {
+        const hash = hashKey(row)
+        if (seen.has(hash)) return true
+        seen.add(hash)
+      }
+      next.push(row)
+      return (open = emit(row))
+    }
+    run(p.base, take)
+    while (open && next.length) {
+      working.set(p.key, next)
+      next = []
+      run(p.step, take)
+    }
+  }
+
+  /** Collects the change and counts what carrying it out will cost, without touching the table. */
+  const write = (p: Write, own: NodeStats, work: Work) => {
+    const table = tableOf(catalog, p.table)
+    const position = (column: string) => table.columns.findIndex((c) => c.name === column)
+    const indexes = catalog.indexes.filter((i) => i.table === p.table).map((i) => ({ height: i.tree.height, at: position(i.column) }))
+    const targets = p.columns.map(position)
+    const changed: Row[] = []
+    run(p.input, (row) => {
+      changed.push(row)
+      own.rows++
+      work(1)
+      for (const { height, at } of indexes) {
+        // Every entry that comes or goes costs a walk down the tree and a write.
+        const old = p.type === 'insert' ? null : table.rows[row[0] as number]![at]
+        const set = targets.indexOf(at)
+        const next = p.type === 'delete' ? null : p.type === 'insert' ? row[at] : set < 0 ? old : row[set + 1]
+        if (old !== next) work(((old === null ? 0 : 1) + (next === null ? 0 : 1)) * (height + 1))
+      }
+      return true
+    })
+    change = { type: p.type, table: p.table, columns: p.columns, rows: changed }
+  }
+
   /** Run a subquery for each row, or once if it doesn't depend on the row. */
   const apply = (p: Apply, emit: Sink, work: Work) => {
-    const slots = slotsOf(p.input)
+    const answer = asker(p, slotsOf(p.input), p.once, work)
+    run(p.input, (row) => {
+      work(1)
+      return emit([...row, answer(row)])
+    })
+  }
+
+  /** Prepares a subquery, and returns a function that answers it for one row. */
+  const asker = (p: SubPlan, slots: Map<string, number>, once: boolean, work: Work): ((row: Row) => Value) => {
     const outer = p.outer.map(({ id, expr }) => {
       const box = { value: null as Value }
       params.set(id, box)
@@ -277,24 +381,49 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       })
       return result
     }
-    if (p.once && p.mode === 'in') {
+    if (once && p.mode === 'in') {
       let found: Set<Value> | null = null
       answer = (v) => {
         found ??= new Set(collect(p.sub).map((row) => (work(1), row[0])))
         if (!found.size) return 0
         return v === null ? null : found.has(v) ? 1 : found.has(null) ? null : 0
       }
-    } else if (p.once) {
+    } else if (once) {
       const ask = answer
       let known: { value: Value } | null = null
       answer = (v) => (known ??= { value: ask(v) }).value
     }
 
-    run(p.input, (row) => {
-      work(1)
+    return (row) => {
       for (const { box, read } of outer) box.value = read(row)
-      return emit([...row, answer(arg(row))])
+      return answer(arg(row))
+    }
+  }
+
+  /** A join condition as a test. Parts that need a subquery are left for last, so it only runs for pairs that pass the rest. */
+  const pairTest = (p: Join, condition: Expr | null, work: Work): ((pair: Row) => boolean) | null => {
+    if (!condition) return null
+    const slots = slotsOf(p.left, p.right)
+    const pair = p.pair ?? []
+    const ids = new Set(pair.map((s) => s.id))
+    const nested = (e: Expr) => [...columnsOf(e)].some((c) => ids.has(c))
+    const plain = joinAnd(splitAnd(condition).filter((c) => !nested(c)))
+    const first = plain && code(plain, slots)
+    if (!pair.length) return (row) => !!first!(row)
+    const asks = pair.map((s) => {
+      const ask = asker(s, new Map(slots), false, work)
+      slots.set(s.id, slots.size)
+      return ask
     })
+    const last = joinAnd(splitAnd(condition).filter(nested))
+    const second = last && code(last, slots)
+    return (row) => {
+      if (first && !first(row)) return false
+      if (!second) return true
+      const full = [...row]
+      for (const ask of asks) full.push(ask(full))
+      return !!second(full)
+    }
   }
 
   /**
@@ -323,7 +452,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
   const nestedLoopJoin = (p: Join, emit: Sink, work: Work) => {
     const inner = collect(p.right)
     const width = schema(p.left).length
-    const on = p.on && code(p.on, slotsOf(p.left, p.right))
+    const on = pairTest(p, p.on, work)
     const used = p.type === 'full' ? new Set<Row>() : null
     const out = joinOutput(p, emit)
     // One buffer is reused for every pair, so only the pairs that match cost an allocation.
@@ -350,7 +479,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
   const hashJoin = (p: Join, emit: Sink, work: Work) => {
     const buildKeys = p.keys.map((k) => code(k.right, slotsOf(p.right)))
     const probeKeys = p.keys.map((k) => code(k.left, slotsOf(p.left)))
-    const residual = p.residual && code(p.residual, slotsOf(p.left, p.right))
+    const residual = pairTest(p, p.residual, work)
     const used = p.type === 'full' ? new Set<Row>() : null
     const inner: Row[] = [] // every right row, but only a full join has to remember them
     const out = joinOutput(p, emit)
@@ -396,7 +525,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     const read = reader(inner, tableOf(catalog, inner.table), code)
     const tree = catalog.findIndex(inner.table, inner.column)!.tree
     const keyOf = code(inner.key, slotsOf(p.left))
-    const residual = p.residual && code(p.residual, slotsOf(p.left, p.right))
+    const residual = pairTest(p, p.residual, work)
     const out = joinOutput(p, emit)
     run(p.left, (left) => {
       work(1)
@@ -406,10 +535,10 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
       if (key !== null) {
         const depth = tree.scan({ lo: key, hi: key }, (id) => {
           innerWork(1)
-          const found = read.rows[id]
+          const found = read.rows[id]!
           if (!read.matches(found)) return true
           innerStats.rows++
-          const row = [...left, ...read.project(found)]
+          const row = [...left, ...read.project(found, id)]
           if (residual && !residual(row)) return true
           let more: boolean
           ;[more, open] = out.matched(left, () => row)
@@ -429,7 +558,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     inputs(p).forEach(count)
   }
   count(plan)
-  return { rows, work: totals.work, moved, stats }
+  return { rows, work: totals.work, moved, stats, change }
 }
 
 function tableOf(catalog: Catalog, name: string): Table {
@@ -450,12 +579,12 @@ function emitUnused(inner: Row[], used: Set<Row>, width: number, emit: Sink) {
 function reader(p: { alias: string; cols: string[]; filter: Expr | null }, table: Table, code: Compile) {
   const slots = new Map(table.columns.map((c, i) => [`${p.alias}.${c.name}`, i]))
   const pred = p.filter ? code(p.filter, slots) : null
-  const picks = p.cols.map((id) => slots.get(id)!)
+  const picks = p.cols.map((id) => slots.get(id) ?? -1) // -1 stands for the row number
   const everything = picks.length === table.columns.length && picks.every((at, i) => at === i)
   return {
     rows: table.rows,
     matches: (row: Row) => !pred || !!pred(row),
-    project: (row: Row): Row => (everything ? row : picks.map((i) => row[i])),
+    project: (row: Row, id: number): Row => (everything ? row : picks.map((i) => (i < 0 ? id : row[i]))),
   }
 }
 
@@ -477,15 +606,19 @@ interface Sortable {
 function sorter(keys: SortKey[], slots: Map<string, number>, code: Compile) {
   const fns = keys.map((k) => code(k.expr, slots))
   const signs = keys.map((k) => (k.desc ? -1 : 1))
+  const compareKeys = (a: Value[], b: Value[]) => {
+    for (let i = 0; i < signs.length; i++) {
+      const { nulls } = keys[i]
+      if (nulls && (a[i] === null) !== (b[i] === null)) return (a[i] === null) === (nulls === 'first') ? -1 : 1
+      const order = compareValues(a[i], b[i])
+      if (order) return order * signs[i]
+    }
+    return 0
+  }
   return {
     decorate: (row: Row, at: number): Sortable => ({ keys: fns.map((f) => f(row)), row, at }),
-    compare: (a: Sortable, b: Sortable) => {
-      for (let i = 0; i < signs.length; i++) {
-        const order = compareValues(a.keys[i], b.keys[i])
-        if (order) return order * signs[i]
-      }
-      return a.at - b.at
-    },
+    compareKeys,
+    compare: (a: Sortable, b: Sortable) => compareKeys(a.keys, b.keys) || a.at - b.at,
   }
 }
 

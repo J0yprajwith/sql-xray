@@ -1,9 +1,9 @@
 import { SqlError } from './ast.ts'
-import type { ColType, Compound, Expr, Frame, OrderItem, Query, Select, Subquery, TableRef } from './ast.ts'
-import type { Catalog } from './catalog.ts'
-import { FUNCTIONS, children, joinAnd, mapChildren, show, some, splitAnd } from './expr.ts'
-import { node, schema } from './plan.ts'
-import type { AggSpec, Plan, SortKey, WindowSpec } from './plan.ts'
+import type { Body, ColType, Compound, Expr, Frame, JoinClause, OrderItem, Query, Select, Statement, Subquery, TableRef, Values } from './ast.ts'
+import type { Catalog, Table } from './catalog.ts'
+import { FUNCTIONS, children, columnsOf, joinAnd, mapChildren, show, some, splitAnd } from './expr.ts'
+import { ROW, node, ownerOf, schema } from './plan.ts'
+import type { AggSpec, Plan, SortKey, SubPlan, WindowSpec } from './plan.ts'
 
 export interface OutputColumn {
   name: string
@@ -29,11 +29,19 @@ export function bind(query: Query, catalog: Catalog): BoundQuery {
   return new Binder(catalog).query(query, null, new Map())
 }
 
+/** The plan for a statement that changes the rows of a table. */
+export function bindWrite(s: Extract<Statement, { kind: 'insert' | 'update' | 'delete' }>, catalog: Catalog): Plan {
+  return new Binder(catalog).write(s)
+}
+
 /** What a WITH name stands for, and the WITH names it can see itself. */
 interface Common {
   query: Query
   columns: string[] | null
   visible: Commons
+  recursive: boolean
+  /** Set while the recursive half of this very query is being bound: a reference means the rows of the last round. */
+  working?: { key: string; output: OutputColumn[]; uses: number }
 }
 type Commons = ReadonlyMap<string, Common>
 
@@ -58,40 +66,41 @@ class Binder {
     return `#${++this.computed}`
   }
 
-  query(q: Query, parent: Scope | null, commons: Commons): BoundQuery {
+  /** `self` is set for a WITH RECURSIVE query, which may mention its own name. */
+  query(q: Query, parent: Scope | null, commons: Commons, self?: { name: string; columns: string[] | null }): BoundQuery {
     if (q.with.length) {
       const extended = new Map(commons)
-      for (const { name, columns, query, pos } of q.with) {
+      for (const { name, columns, query, recursive, pos } of q.with) {
         if (q.with.filter((w) => w.name === name).length > 1) throw new SqlError(`WITH defines ${name} twice.`, pos)
-        extended.set(name, { query, columns, visible: new Map(extended) })
+        extended.set(name, { query, columns, recursive, visible: new Map(extended) })
       }
       commons = extended
     }
     if (q.body.kind === 'select') return this.select(q.body, q, parent, commons)
 
-    const { plan, output } = this.compound(q.body, parent, commons)
+    const { plan, output } = self && q.body.kind === 'compound' && mentions(q.body.right, self.name)
+      ? this.recursive(q.body, self, commons)
+      : this.body(q.body, parent, commons)
     const ids = schema(plan)
-    const keys = q.orderBy.map(({ expr, desc }): SortKey => {
+    const keys = q.orderBy.map(({ expr, desc, nulls }): SortKey => {
       const at = expr.kind === 'lit' && expr.type === 'INTEGER' ? (expr.value as number) - 1
         : expr.kind === 'col' && !expr.table ? output.findIndex((c) => c.name.toLowerCase() === expr.name) : -1
       if (!output[at]) {
         const names = output.map((c) => c.name).join(', ')
-        throw new SqlError(`After ${(q.body as Compound).op}, you can only sort by a column of the result: ${names}, or its position.`, expr.kind === 'col' ? expr.pos : null)
+        throw new SqlError(`After ${q.body.kind === 'compound' ? q.body.op : 'VALUES'}, you can only sort by a column of the result: ${names}, or its position.`, expr.kind === 'col' ? expr.pos : null)
       }
-      return { expr: { kind: 'col', id: ids[at], name: output[at].name, type: output[at].type }, desc }
+      return { expr: { kind: 'col', id: ids[at], name: output[at].name, type: output[at].type }, desc, nulls }
     })
     return { plan: cut(keys.length ? node({ op: 'sort', input: plan, keys }) : plan, q), output }
   }
 
-  compound(body: Compound | Select, parent: Scope | null, commons: Commons): BoundQuery {
+  body(body: Body, parent: Scope | null, commons: Commons): BoundQuery {
     if (body.kind === 'select') return this.select(body, NO_ORDER, parent, commons)
-    const left = this.compound(body.left, parent, commons)
-    const right = this.select(body.right, NO_ORDER, parent, commons)
-    const [a, b] = [left.output.length, right.output.length]
-    if (a !== b) throw new SqlError(`${body.op} needs the same number of columns on both sides, but the first has ${a} and the second has ${b}.`, body.pos)
-    const output = left.output.map((c, i) => ({ name: c.name, type: common(c.type, right.output[i].type, `Column ${i + 1} of ${body.op}`) }))
-    const owner = this.owner()
-    const sides = { left: left.plan, right: right.plan, cols: output.map((_, i) => `${owner}.${i}`) }
+    if (body.kind === 'values') return this.values(body, parent, commons)
+    const left = this.body(body.left, parent, commons)
+    const right = this.body(body.right, parent, commons)
+    const output = sameShape(left.output, right.output, body)
+    const sides = { left: left.plan, right: right.plan, cols: this.columns(output) }
     if (body.op === 'INTERSECT' || body.op === 'EXCEPT') {
       return { plan: node({ op: 'setOp', type: body.op === 'EXCEPT' ? 'except' : 'intersect', ...sides }), output }
     }
@@ -99,24 +108,87 @@ class Binder {
     return { plan: body.op === 'UNION' ? node({ op: 'distinct', input: all }) : all, output }
   }
 
+  /** Fresh ids for the columns of a result. */
+  columns(output: OutputColumn[]) {
+    const owner = this.owner()
+    return output.map((_, i) => `${owner}.${i}`)
+  }
+
+  values(body: Values, parent: Scope | null, commons: Commons): BoundQuery {
+    const scope = new Scope(this, parent, commons)
+    const rows = body.rows.map((row) => row.map((e) => {
+      const bound = only(scope.bind(e), 'VALUES')
+      if (hasSubquery(bound)) throw new SqlError("Subqueries aren't supported inside VALUES. Use SELECT instead.", body.pos)
+      return bound
+    }))
+    const output = rows[0].map((_, i) => ({ name: `column${i + 1}`, type: rows.map((r) => r[i].type).reduce((a, b) => common(a, b, `Column ${i + 1} of VALUES`)) }))
+    return { plan: node({ op: 'values', cols: this.columns(output), rows }), output }
+  }
+
+  /** `base UNION ALL step`, where the step reads the rows of the round before it. */
+  recursive(body: Compound, self: { name: string; columns: string[] | null }, commons: Commons): BoundQuery {
+    if (body.op !== 'UNION' && body.op !== 'UNION ALL') throw new SqlError(`A recursive query joins its two halves with UNION or UNION ALL, not ${body.op}.`, body.pos)
+    const base = this.body(body.left, null, commons)
+    const key = this.owner()
+    const named = base.output.map((c, i) => ({ ...c, name: self.columns?.[i] ?? c.name }))
+    const working = { key, output: named, uses: 0 }
+    const step = this.body(body.right, null, new Map([...commons, [self.name, { ...commons.get(self.name)!, working }]]))
+    if (working.uses !== 1) throw new SqlError(`The second half of a recursive query has to read ${self.name} exactly once, and this one reads it ${working.uses} times.`, body.pos)
+    const output = sameShape(base.output, step.output, body)
+    return { plan: node({ op: 'recursive', base: base.plan, step: step.plan, cols: this.columns(output), key, name: self.name, distinct: body.op === 'UNION' }), output }
+  }
+
+  write(s: Extract<Statement, { kind: 'insert' | 'update' | 'delete' }>): Plan {
+    const table = this.catalog.tables.get(s.table)
+    if (!table) throw new SqlError(`There's no table called ${s.table}.${suggest(s.table, [...this.catalog.tables.keys()])}`, s.pos)
+    const position = (name: string, pos: number) => {
+      const at = table.columns.findIndex((c) => c.name === name)
+      if (at < 0) throw new SqlError(`${table.name} has no column called ${name}.${suggest(name, table.columns.map((c) => c.name))}`, pos)
+      return at
+    }
+    const owner = this.owner()
+
+    if (s.kind === 'insert') {
+      const { plan, output } = this.query(s.source, null, new Map())
+      const targets = s.columns ? s.columns.map((c) => position(c.name, c.pos)) : table.columns.map((_, i) => i)
+      const twice = s.columns?.find((c, i) => s.columns!.findIndex((d) => d.name === c.name) < i)
+      if (twice) throw new SqlError(`${twice.name} is listed twice.`, twice.pos)
+      if (output.length !== targets.length) {
+        throw new SqlError(`${s.columns ? 'The column list has' : `${table.name} has`} ${targets.length} column${targets.length === 1 ? '' : 's'}, but each new row has ${output.length} value${output.length === 1 ? '' : 's'}.`, s.pos)
+      }
+      const ids = schema(plan)
+      const items = table.columns.map((c, i) => {
+        const from = targets.indexOf(i)
+        const expr: Expr = from < 0 ? { kind: 'lit', value: null, type: 'NULL' } : { kind: 'col', id: ids[from], name: output[from].name, type: output[from].type }
+        return { id: `${owner}.${i}`, name: c.name, expr: storable(expr, c, output[from]?.name ?? c.name, s.pos) }
+      })
+      return node({ op: 'write', type: 'insert', table: table.name, input: node({ op: 'project', input: plan, items }), columns: table.columns.map((c) => c.name) })
+    }
+
+    const scope = new Scope(this, null, new Map())
+    let plan = scope.add({ table: s.table, query: null, alias: s.alias, pos: s.pos })
+    const row = `${schema(plan)[0].split('.')[0]}.${ROW}`
+    if (plan.op === 'scan') plan = { ...plan, cols: [row, ...plan.cols] }
+    const values = s.kind === 'update'
+      ? s.set.map(({ column, value, pos }) => ({ column: table.columns[position(column, pos)], expr: only(scope.bind(value), 'SET'), pos }))
+      : []
+    if (s.where) plan = this.filter(plan, condition(scope.bind(only(s.where, 'WHERE')), 'WHERE'))
+    const items = [{ id: `${owner}.row`, name: ROW, expr: { kind: 'col', id: row, name: ROW, type: 'INTEGER' } as Expr }]
+    for (const [i, v] of values.entries()) {
+      if (values.findIndex((w) => w.column === v.column) < i) throw new SqlError(`${v.column.name} is set twice.`, v.pos)
+      let expr: Expr
+      ;[expr, plan] = this.place(v.expr, plan)
+      items.push({ id: `${owner}.${i}`, name: v.column.name, expr: storable(expr, v.column, show(v.expr), v.pos) })
+    }
+    return node({ op: 'write', type: s.kind, table: table.name, input: node({ op: 'project', input: plan, items }), columns: values.map((v) => v.column.name) })
+  }
+
   select(select: Select, q: Pick<Query, 'orderBy' | 'limit' | 'offset'>, parent: Scope | null, commons: Commons): BoundQuery {
     const scope = new Scope(this, parent, commons)
 
     // FROM and JOIN
     let plan: Plan = select.from ? scope.add(select.from) : node({ op: 'single' })
-    for (const join of select.joins) {
-      const right = scope.add(join.ref)
-      const on = splitAnd(join.on && condition(scope.bind(only(join.on, 'ON')), 'ON'))
-      const later = on.filter(hasSubquery)
-      if (later.length && join.type !== 'inner') {
-        throw new SqlError(`Subqueries aren't supported in the ON of a ${join.type.toUpperCase()} JOIN. Join to the subquery instead.`, join.ref.pos)
-      }
-      const base = { op: 'join' as const, algo: 'nested' as const, on: joinAnd(on.filter((c) => !hasSubquery(c))), keys: [], residual: null }
-      plan = join.type === 'right'
-        ? node({ ...base, type: 'left', left: right, right: plan })
-        : node({ ...base, type: join.type, left: plan, right })
-      if (later.length) plan = this.filter(plan, joinAnd(later)!)
-    }
+    for (const join of select.joins) plan = this.join(plan, join, scope)
 
     if (select.where) plan = this.filter(plan, condition(scope.bind(only(select.where, 'WHERE')), 'WHERE'))
 
@@ -141,9 +213,9 @@ class Binder {
     }
     const groupBy = select.groupBy.map((e) => only(byPosition(e, 'GROUP BY') ?? scope.bind(e), 'GROUP BY'))
     let having = select.having && condition(noWindows(scope.bind(select.having), 'HAVING'), 'HAVING')
-    let orderBy: SortKey[] = q.orderBy.map(({ expr, desc }) => {
+    let orderBy: SortKey[] = q.orderBy.map(({ expr, desc, nulls }) => {
       const named = expr.kind === 'col' && !expr.table ? scope.outputs.get(expr.name) : undefined
-      return { expr: byPosition(expr, 'ORDER BY') ?? named ?? scope.bind(expr), desc }
+      return { expr: byPosition(expr, 'ORDER BY') ?? named ?? scope.bind(expr), desc, nulls }
     })
 
     // GROUP BY and aggregates
@@ -151,10 +223,13 @@ class Binder {
     if (groupBy.length || aggregates.length) {
       const owner = this.owner()
       const keys = [...new Map(groupBy.map((e) => [show(e), { id: e.kind === 'col' ? e.id : `${owner}.key.${show(e)}`, expr: e }])).values()]
-      const aggs: AggSpec[] = [...new Map(aggregates.map((a) => [show(a), { id: `${owner}.agg.${show(a)}`, text: show(a), fn: a.fn, arg: a.arg, distinct: a.distinct }])).values()]
+      const aggs: AggSpec[] = [...new Map(aggregates.map((a) => [show(a), { id: `${owner}.agg.${show(a)}`, text: show(a), fn: a.fn, arg: a.arg, distinct: a.distinct, separator: a.separator, order: a.order }])).values()]
       const keyIds = new Map(keys.map((k) => [show(k.expr), k.id]))
       for (const k of keys) [k.expr, plan] = this.place(k.expr, plan)
-      for (const a of aggs) if (a.arg) [a.arg, plan] = this.place(a.arg, plan)
+      for (const a of aggs) {
+        if (a.arg) [a.arg, plan] = this.place(a.arg, plan)
+        a.order = a.order?.map((o) => ({ ...o, expr: noSubquery(o.expr, a.fn) }))
+      }
       plan = node({ op: 'aggregate', input: plan, keys, aggs })
 
       const groupColumns = new Set(keys.map((k) => k.id))
@@ -164,9 +239,11 @@ class Binder {
         if (e.kind === 'col') {
           throw new SqlError(`${e.name} has many values per group. Add it to GROUP BY, or wrap it in something like MAX(${e.name}).`, e.pos)
         }
-        const stray = e.kind === 'sub' && e.bound!.outer.find((o) => !groupColumns.has(o.id))
+        const grouped = (x: Expr) => keyIds.has(show(x)) || [...columnsOf(x)].every((c) => groupColumns.has(c))
+        const stray = e.kind === 'sub' && e.bound!.outer.find((o) => !grouped(o.expr))
         if (stray) throw new SqlError(`This subquery uses ${show(stray.expr)}, which has many values per group. Add it to GROUP BY.`, e.pos)
-        return mapChildren(e, lift)
+        const lifted = mapChildren(e, lift)
+        return lifted.kind === 'sub' ? { ...lifted, bound: { ...lifted.bound!, outer: lifted.bound!.outer.map((o) => ({ ...o, expr: lift(o.expr) })) } } : lifted
       }
       for (const item of items) item.expr = lift(item.expr)
       orderBy = orderBy.map((o) => ({ ...o, expr: lift(o.expr) }))
@@ -191,10 +268,10 @@ class Binder {
     if (select.distinct) {
       plan = node({ op: 'distinct', input: project(plan) })
       if (orderBy.length) {
-        const keys = orderBy.map(({ expr, desc }) => {
+        const keys = orderBy.map(({ expr, desc, nulls }) => {
           const at = items.findIndex((i) => show(i.expr) === show(expr))
           if (at < 0) throw new SqlError(`With DISTINCT, you can only sort by columns in the SELECT list, and ${show(expr)} isn't there.`)
-          return { expr: { kind: 'col', id: `${owner}.${at}`, name: items[at].name, type: expr.type } satisfies Expr, desc }
+          return { expr: { kind: 'col', id: `${owner}.${at}`, name: items[at].name, type: expr.type } satisfies Expr, desc, nulls }
         })
         plan = node({ op: 'sort', input: plan, keys })
       }
@@ -202,6 +279,63 @@ class Binder {
     }
     if (orderBy.length) plan = node({ op: 'sort', input: plan, keys: orderBy })
     return { plan: project(cut(plan, q)), output }
+  }
+
+  join(plan: Plan, join: JoinClause, scope: Scope): Plan {
+    const shared = join.using === 'natural' ? null : join.using
+    const before = join.using ? scope.names() : []
+    // Look the shared columns up on the left before the right side makes their names ambiguous.
+    const lefts = new Map((shared ?? before).flatMap((name) => {
+      const found = before.includes(name) ? scope.shared(name, join.ref.pos) : null
+      if (!found && shared) throw new SqlError(`USING (${name}) needs that column on both sides, and it isn't on the left.`, join.ref.pos)
+      return found ? [[name, found]] : []
+    }))
+    let right = scope.add(join.ref)
+    const parts: Expr[] = []
+    if (join.using) {
+      const source = scope.sources.at(-1)!
+      for (const [name, l] of lefts) {
+        const column = source.columns.find((c) => c.name === name)
+        if (!column && shared) throw new SqlError(`USING (${name}) needs that column on both sides, and ${source.of} doesn't have it.`, join.ref.pos)
+        if (!column) continue
+        const r: Expr = { kind: 'col', id: `${source.unique}.${name}`, table: source.unique, name, type: column.type }
+        comparable(l, r, join.ref.pos)
+        parts.push({ kind: 'bin', op: '=', left: l, right: r, type: 'BOOLEAN' })
+        // From here on, the plain name means whichever side can't be missing.
+        const value: Expr = join.type === 'right' ? r : join.type === 'full' ? { kind: 'func', name: 'COALESCE', args: [l, r], type: common(l.type, r.type, name) } : l
+        const owners = scope.merged.get(name)?.owners ?? new Set(scope.sources.slice(0, -1).filter((s) => s.columns.some((c) => c.name === name)).map((s) => s.unique))
+        scope.merged.set(name, { value, owners: owners.add(source.unique) })
+      }
+    } else parts.push(...splitAnd(join.on && condition(scope.bind(only(join.on, 'ON')), 'ON')))
+
+    const plain = parts.filter((c) => !hasSubquery(c))
+    const nested = parts.filter(hasSubquery)
+    let later: Expr | null = null
+    const pair: SubPlan[] = []
+    if (join.type === 'inner') later = joinAnd(nested) // the same as a filter afterwards
+    else {
+      const [own, other] = [new Set(schema(right).map(ownerOf)), new Set(schema(plan).map(ownerOf))]
+      for (const c of nested) {
+        // Run each subquery on the one side it needs. Only when it needs both does it have to run for every pair.
+        const needs = new Set(subqueriesIn(c).flatMap((s) => [...(s.arg ? columnsOf(s.arg) : []), ...s.bound!.outer.flatMap((o) => [...columnsOf(o.expr)])]).map(ownerOf))
+        const fits = (side: Set<string>) => [...needs].every((o) => side.has(o))
+        let e: Expr = c
+        if (fits(own)) [e, right] = this.place(c, right)
+        else if (fits(other)) [e, plan] = this.place(c, plan)
+        else {
+          const holder: Plan = node({ op: 'empty', cols: [] })
+          let placed: Plan
+          ;[e, placed] = this.place(c, holder)
+          for (; placed.op === 'apply'; placed = placed.input) pair.unshift({ sub: placed.sub, id: placed.id, mode: placed.mode, arg: placed.arg, outer: placed.outer, text: placed.text })
+        }
+        plain.push(e)
+      }
+    }
+    const base = { op: 'join' as const, algo: 'nested' as const, on: joinAnd(plain), keys: [], residual: null, ...(pair.length && { pair }) }
+    const joined = join.type === 'right'
+      ? node({ ...base, type: 'left', left: right, right: plan })
+      : node({ ...base, type: join.type, left: plan, right })
+    return later ? this.filter(joined, later) : joined
   }
 
   filter(input: Plan, condition: Expr): Plan {
@@ -276,11 +410,20 @@ class Scope {
   outputs = new Map<string, Expr>()
   /** While a subquery is being bound: the columns of this scope that it uses. */
   captured: Map<string, Expr> | null = null
+  /** Columns joined with USING. Their plain name means one value for the tables that were joined on it, not one each. */
+  merged = new Map<string, { value: Expr; owners: Set<string> }>()
 
   constructor(binder: Binder, parent: Scope | null, commons: Commons) {
     this.binder = binder
     this.parent = parent
     this.commons = commons
+  }
+
+  names() {
+    return [...new Set(this.sources.flatMap((s) => s.columns.map((c) => c.name)))]
+  }
+  shared(name: string, pos: number): Expr {
+    return this.local({ kind: 'col', id: '', name, type: 'NULL', pos })!
   }
 
   add(ref: TableRef): Plan {
@@ -289,10 +432,18 @@ class Scope {
     }
     const unique = this.binder.uniqueAlias(ref.alias)
     const common = ref.table === null ? undefined : this.commons.get(ref.table)
+    if (common?.working) {
+      const { key, output } = common.working
+      if (this.parent) throw new SqlError(`${ref.table} can't be used in a subquery inside its own definition. Join to it instead.`, ref.pos)
+      common.working.uses++
+      const columns = output.map((c) => ({ name: c.name.toLowerCase(), type: c.type }))
+      this.sources.push({ alias: ref.alias, unique, of: ref.table!, columns })
+      return node({ op: 'working', key, name: ref.table!, cols: columns.map((c) => `${unique}.${c.name}`) })
+    }
     if (ref.query || common) {
       const { plan, output } = ref.query
         ? this.binder.query(ref.query, this.parent, this.commons)
-        : this.binder.query(common!.query, null, common!.visible)
+        : this.binder.query(common!.query, null, common!.recursive ? new Map([...common!.visible, [ref.table!, common!]]) : common!.visible, common!.recursive ? { name: ref.table!, columns: common!.columns } : undefined)
       if (common?.columns && common.columns.length !== output.length) {
         throw new SqlError(`${ref.table} names ${common.columns.length} columns, but its SELECT has ${output.length}.`, ref.pos)
       }
@@ -320,8 +471,16 @@ class Scope {
   star(alias: string | undefined, pos: number) {
     const from = alias ? this.sources.filter((t) => t.alias === alias) : this.sources
     if (!from.length) throw new SqlError(alias ? `There's no table called ${alias} in this query.` : '* needs a FROM to get its columns from.', pos)
+    const done = new Set<string>()
     return from.flatMap(({ unique, columns }) =>
-      columns.map((c): { name: string; expr: Expr } => ({ name: c.name, expr: { kind: 'col', id: `${unique}.${c.name}`, table: unique, name: c.name, type: c.type, pos } })),
+      columns.flatMap((c): { name: string; expr: Expr }[] => {
+        // A plain * shows a column joined with USING once. `t.*` still shows the table's own.
+        const found = alias ? undefined : this.merged.get(c.name)
+        const merged = found?.owners.has(unique) ? found.value : undefined
+        if (merged && done.has(c.name)) return []
+        if (merged) done.add(c.name)
+        return [{ name: c.name, expr: merged ?? { kind: 'col', id: `${unique}.${c.name}`, table: unique, name: c.name, type: c.type, pos } }]
+      }),
     )
   }
 
@@ -336,6 +495,8 @@ class Scope {
       return make(owner, column.type)
     }
     const owners = this.sources.filter((t) => t.columns.some((c) => c.name === e.name))
+    const merged = this.merged.get(e.name)
+    if (merged && owners.every((o) => merged.owners.has(o.unique))) return merged.value
     if (owners.length > 1) {
       throw new SqlError(`${e.name} is in more than one table. Write ${owners.map((o) => `${o.alias}.${e.name}`).join(' or ')}.`, e.pos)
     }
@@ -348,9 +509,11 @@ class Scope {
     if (here) return here
     for (let scope = this.parent; scope; scope = scope.parent) {
       const found = scope.local(e)
-      if (found?.kind !== 'col') continue
-      scope.captured!.set(found.id, found)
-      return { kind: 'outer', id: found.id, name: e.name, type: found.type }
+      if (!found) continue
+      // Usually a plain column. A column merged by a FULL JOIN is worked out from two, so it goes by its text.
+      const id = found.kind === 'col' ? found.id : `#outer.${show(found)}`
+      scope.captured!.set(id, found)
+      return { kind: 'outer', id, name: e.name, type: found.type }
     }
 
     const scopes: Scope[] = []
@@ -408,14 +571,12 @@ class Scope {
         const type = [...e.whens.map((w) => w.then), ...(e.otherwise ? [e.otherwise] : [])].map((x) => x.type).reduce((a, b) => common(a, b, 'CASE'))
         return { ...e, type }
       }
-      case 'cast':
-        if (e.arg.type === 'TEXT' && e.type !== 'TEXT') throw new SqlError(`CAST from TEXT to ${e.type} isn't supported.`)
-        if (e.arg.type === 'REAL' && e.type === 'TEXT') throw new SqlError("CAST from REAL to TEXT isn't supported.")
-        return e
+      case 'cast': return e
       case 'agg': {
         if (e.arg && findAggregates(e.arg).length) throw new SqlError(`${e.fn} can't contain another aggregate.`, e.pos)
         if (e.arg) noWindows(e.arg, e.fn)
-        return { ...e, type: aggregateType(e.fn, e.arg, e.pos) }
+        for (const o of e.order ?? []) only(o.expr, e.fn)
+        return { ...e, arg: e.fn === 'GROUP_CONCAT' ? asText(e.arg!) : e.arg, type: aggregateType(e.fn, e.arg, e.pos) }
       }
       case 'func': return bindFunction(e)
     }
@@ -426,29 +587,36 @@ function aggregateType(fn: string, arg: Expr | null, pos?: number): ColType {
   if ((fn === 'SUM' || fn === 'AVG') && !isNumber(arg!.type)) {
     throw new SqlError(`${fn} needs numbers, but ${show(arg!)} is ${article(arg!.type)}.`, pos)
   }
-  return fn === 'COUNT' ? 'INTEGER' : fn === 'AVG' ? 'REAL' : arg!.type
+  return fn === 'COUNT' ? 'INTEGER' : fn === 'AVG' ? 'REAL' : fn === 'GROUP_CONCAT' ? 'TEXT' : arg!.type
 }
 
-const WINDOW_ARGS: Record<string, [number, number]> = { ROW_NUMBER: [0, 0], RANK: [0, 0], DENSE_RANK: [0, 0], NTILE: [1, 1], LAG: [1, 3], LEAD: [1, 3], FIRST_VALUE: [1, 1], LAST_VALUE: [1, 1] }
+const WINDOW_ARGS: Record<string, [number, number]> = { ROW_NUMBER: [0, 0], RANK: [0, 0], DENSE_RANK: [0, 0], NTILE: [1, 1], LAG: [1, 3], LEAD: [1, 3], FIRST_VALUE: [1, 1], LAST_VALUE: [1, 1], NTH_VALUE: [2, 2], PERCENT_RANK: [0, 0], CUME_DIST: [0, 0] }
+const FROM_FRAME = new Set(['FIRST_VALUE', 'LAST_VALUE', 'NTH_VALUE'])
 
 function bindWindow(e: Extract<Expr, { kind: 'win' }>): Expr {
   if (some(e, (x) => x.kind === 'win' && x !== e)) throw new SqlError("A window function can't contain another one.", e.pos)
-  const { fn, args, pos } = e
+  const { fn, args, pos, frame } = e
+  const counted = frame ? [frame.start, frame.end].filter((f) => f.kind === 'preceding' || f.kind === 'following') : []
+  if (frame && frame.unit !== 'range' && counted.some((f) => !Number.isInteger(f.offset))) throw new SqlError(`${frame.unit.toUpperCase()} counts whole ${frame.unit}, so it needs a whole number.`, pos)
+  if (frame?.unit === 'range' && counted.length && (e.order.length !== 1 || !isNumber(e.order[0].expr.type))) {
+    throw new SqlError('RANGE with a number needs exactly one ORDER BY column, and it has to be a number.', pos)
+  }
+  if (frame?.unit === 'groups' && !e.order.length) throw new SqlError('GROUPS needs an ORDER BY inside OVER.', pos)
   const range = WINDOW_ARGS[fn]
   if (!range) {
-    if (!['COUNT', 'SUM', 'AVG', 'MIN', 'MAX'].includes(fn)) throw new SqlError(`${fn} can't be used with OVER.`, pos)
-    return { ...e, type: aggregateType(fn, args[0] ?? null, pos) }
+    if (!['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'GROUP_CONCAT'].includes(fn)) throw new SqlError(`${fn} can't be used with OVER.`, pos)
+    return { ...e, args: fn === 'GROUP_CONCAT' ? [asText(args[0]), ...args.slice(1)] : args, type: aggregateType(fn, args[0] ?? null, pos) }
   }
   if (args.length < range[0] || args.length > range[1]) {
     throw new SqlError(`${fn} takes ${range[0] === range[1] ? range[0] : `${range[0]} to ${range[1]}`} value${range[1] === 1 ? '' : 's'}, not ${args.length}.`, pos)
   }
-  if (!e.order.length && fn !== 'FIRST_VALUE' && fn !== 'LAST_VALUE') throw new SqlError(`${fn} needs an ORDER BY inside OVER, or the answer would be random.`, pos)
+  if (!e.order.length && !FROM_FRAME.has(fn)) throw new SqlError(`${fn} needs an ORDER BY inside OVER, or the answer would be random.`, pos)
   const step = fn === 'NTILE' ? args[0] : args[1]
-  if (step && range[0] !== 0 && !(step.kind === 'lit' && step.type === 'INTEGER' && (step.value as number) >= (fn === 'NTILE' ? 1 : 0))) {
+  if (step && range[0] !== 0 && !(step.kind === 'lit' && step.type === 'INTEGER' && (step.value as number) >= (fn === 'NTILE' || fn === 'NTH_VALUE' ? 1 : 0))) {
     throw new SqlError(`${fn} needs a whole number here, not ${show(step)}.`, pos)
   }
   if (fn === 'LAG' || fn === 'LEAD') return { ...e, type: args[2] ? common(args[0].type, args[2].type, fn) : args[0].type }
-  return { ...e, type: args.length && fn !== 'NTILE' ? args[0].type : 'INTEGER' }
+  return { ...e, type: fn === 'PERCENT_RANK' || fn === 'CUME_DIST' ? 'REAL' : args.length && fn !== 'NTILE' ? args[0].type : 'INTEGER' }
 }
 
 function bindBinary(e: Extract<Expr, { kind: 'bin' }>): Expr {
@@ -456,7 +624,7 @@ function bindBinary(e: Extract<Expr, { kind: 'bin' }>): Expr {
   switch (op) {
     case 'AND': case 'OR':
       return { ...e, left: condition(left, op), right: condition(right, op), type: 'BOOLEAN' }
-    case '=': case '<>': case '<': case '<=': case '>': case '>=':
+    case '=': case '<>': case '<': case '<=': case '>': case '>=': case 'IS': case 'IS NOT':
       comparable(left, right, pos)
       return { ...e, type: 'BOOLEAN' }
     case '||':
@@ -476,13 +644,13 @@ function bindBinary(e: Extract<Expr, { kind: 'bin' }>): Expr {
 }
 
 function bindFunction(e: Extract<Expr, { kind: 'func' }>): Expr {
-  if (e.name === 'COALESCE') {
-    if (e.args.length < 2) throw new SqlError('COALESCE needs at least two values.', e.pos)
-    return { ...e, type: e.args.map((a) => a.type).reduce((a, b) => common(a, b, 'COALESCE')) }
+  if (e.name === 'COALESCE' || e.name === 'MIN' || e.name === 'MAX') {
+    if (e.args.length < 2) throw new SqlError(`${e.name} needs at least two values.`, e.pos)
+    return { ...e, type: e.args.map((a) => a.type).reduce((a, b) => common(a, b, e.name)) }
   }
   const fn = Object.hasOwn(FUNCTIONS, e.name) ? FUNCTIONS[e.name] : undefined
   if (!fn) {
-    const known = [...Object.keys(FUNCTIONS), 'COALESCE', 'IFNULL', 'NULLIF', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', ...Object.keys(WINDOW_ARGS)]
+    const known = [...Object.keys(FUNCTIONS), 'COALESCE', 'IFNULL', 'NULLIF', 'IIF', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'TOTAL', 'GROUP_CONCAT', ...Object.keys(WINDOW_ARGS)]
     throw new SqlError(`There's no function called ${e.name}.${suggest(e.name, known) || ` Available: ${known.join(', ')}.`}`, e.pos)
   }
   const required = fn.args.filter((a) => !a.endsWith('?')).length
@@ -518,7 +686,36 @@ function condition(e: Expr, where: string): Expr {
   return e
 }
 
+const subqueriesIn = (e: Expr): Subquery[] => [...(e.kind === 'sub' ? [e] : []), ...children(e).flatMap(subqueriesIn)]
 const hasSubquery = (e: Expr) => some(e, (x) => x.kind === 'sub')
+const asText = (e: Expr): Expr => (e.type === 'TEXT' ? e : { kind: 'cast', arg: e, type: 'TEXT' })
+
+function noSubquery(e: Expr, where: string): Expr {
+  if (hasSubquery(e)) throw new SqlError(`Subqueries aren't supported in the ORDER BY of ${where}.`)
+  return e
+}
+
+/** The columns of a UNION and its relatives: names from the first side, types that fit both. */
+function sameShape(left: OutputColumn[], right: OutputColumn[], body: Compound): OutputColumn[] {
+  const [a, b] = [left.length, right.length]
+  if (a !== b) throw new SqlError(`${body.op} needs the same number of columns on both sides, but the first has ${a} and the second has ${b}.`, body.pos)
+  return left.map((c, i) => ({ name: c.name, type: common(c.type, right[i].type, `Column ${i + 1} of ${body.op}`) }))
+}
+
+/** Whether a FROM clause reads a table called `name`. */
+function mentions(body: Select | Values, name: string): boolean {
+  if (body.kind === 'values') return false
+  const reads = (q: Query): boolean => inBody(q.body)
+  const inBody = (b: Body): boolean => (b.kind === 'compound' ? inBody(b.left) || mentions(b.right, name) : mentions(b, name))
+  return [body.from, ...body.joins.map((j) => j.ref)].some((ref) => ref && (ref.table === name || (ref.query !== null && reads(ref.query))))
+}
+
+/** Checks that a value fits the column it's going into. */
+function storable(e: Expr, column: Table['columns'][number], label: string, pos: number): Expr {
+  const fits = e.type === 'NULL' || e.type === column.type || (column.type === 'REAL' && isNumber(e.type)) || (column.type !== 'TEXT' && e.type === 'BOOLEAN')
+  if (!fits) throw new SqlError(`${column.name} holds ${column.type}, but ${label} is ${article(e.type)}. Use CAST if you mean it.`, pos)
+  return e
+}
 
 function findAggregates(e: Expr): Extract<Expr, { kind: 'agg' }>[] {
   return e.kind === 'agg' ? [e] : children(e).flatMap(findAggregates)

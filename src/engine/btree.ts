@@ -126,6 +126,77 @@ export class BPlusTree {
     return depth
   }
 
+  /** Remove one entry. Returns false if it isn't there. */
+  delete(key: Key, row: number): boolean {
+    if (!this.deleteFrom(this.root, key, row)) return false
+    if (!this.root.leaf && !this.root.keys.length) {
+      this.root = this.root.children[0]
+      this.height--
+    }
+    this.size--
+    return true
+  }
+
+  private deleteFrom(node: Node, key: Key, row: number): boolean {
+    if (node.leaf) {
+      for (let i = lowerBound(node.keys, key); i < node.keys.length && node.keys[i] === key; i++) {
+        if (node.rows[i] !== row) continue
+        node.keys.splice(i, 1)
+        node.rows.splice(i, 1)
+        return true
+      }
+      return false
+    }
+    // Duplicates can be spread over several children, so try each one that might hold the key.
+    for (let i = lowerBound(node.keys, key); i <= upperBound(node.keys, key); i++) {
+      if (!this.deleteFrom(node.children[i], key, row)) continue
+      if (node.children[i].keys.length < this.order >> 1) this.refill(node, i)
+      return true
+    }
+    return false
+  }
+
+  /** A child has become less than half full. Borrow an entry from a neighbour, or merge with one that has none to spare. */
+  private refill(parent: Inner, i: number) {
+    const spare = (n: Node | undefined) => n && n.keys.length > this.order >> 1
+    const [left, child, right] = [parent.children[i - 1], parent.children[i], parent.children[i + 1]]
+    if (spare(left)) {
+      if (left.leaf && child.leaf) {
+        child.keys.unshift(left.keys.pop()!)
+        child.rows.unshift(left.rows.pop()!)
+        parent.keys[i - 1] = child.keys[0]
+      } else if (!left.leaf && !child.leaf) {
+        child.keys.unshift(parent.keys[i - 1])
+        child.children.unshift(left.children.pop()!)
+        parent.keys[i - 1] = left.keys.pop()!
+      }
+    } else if (spare(right)) {
+      if (right.leaf && child.leaf) {
+        child.keys.push(right.keys.shift()!)
+        child.rows.push(right.rows.shift()!)
+        parent.keys[i] = right.keys[0]
+      } else if (!right.leaf && !child.leaf) {
+        child.keys.push(parent.keys[i])
+        child.children.push(right.children.shift()!)
+        parent.keys[i] = right.keys.shift()!
+      }
+    } else {
+      const at = left ? i - 1 : i // merge the children at `at` and `at + 1`
+      const [into, from] = [parent.children[at], parent.children[at + 1]]
+      if (into.leaf && from.leaf) {
+        into.keys.push(...from.keys)
+        into.rows.push(...from.rows)
+        into.next = from.next
+        if (from.next) from.next.prev = into
+      } else if (!into.leaf && !from.leaf) {
+        into.keys.push(parent.keys[at], ...from.keys)
+        into.children.push(...from.children)
+      }
+      parent.keys.splice(at, 1)
+      parent.children.splice(at + 1, 1)
+    }
+  }
+
   find(key: Key): number[] {
     const rows: number[] = []
     this.scan({ lo: key, hi: key }, (row) => (rows.push(row), true))

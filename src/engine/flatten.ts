@@ -1,6 +1,6 @@
 import type { Expr } from './ast.ts'
 import type { Catalog } from './catalog.ts'
-import { columnsOf, hasOuter, joinAnd, mapChildren, show, splitAnd, substitute } from './expr.ts'
+import { FUNCTIONS, columnsOf, hasOuter, joinAnd, mapChildren, show, splitAnd, substitute } from './expr.ts'
 import { aliasesOf, exprsOf, mapExprs, mapInputs, node, schema, walk } from './plan.ts'
 import type { Aggregate, Apply, Plan } from './plan.ts'
 
@@ -142,7 +142,7 @@ function pullOuter(plan: Plan, outer: Apply['outer']): { plan: Plan; on: Expr[] 
         return pred ? node({ op: 'filter', input, pred }) : input
       }
       case 'join': {
-        if (p.type === 'full') return free(p) ? p : null
+        if (p.type === 'full' || p.pair) return free(p) ? p : null
         // Only the side that can't lose rows to NULL filling can have conditions lifted out of it.
         const left = pull(p.left)
         const right = p.type === 'inner' ? pull(p.right) : free(p.right) ? p.right : null
@@ -233,7 +233,8 @@ function mergeProjects(plan: Plan, note: (text: string) => void): Plan {
         }
         case 'apply': return node({ ...p, input: visit(p.input, f, optional), sub: visit(p.sub, true, false) })
         case 'append': case 'setOp': return node({ ...p, left: visit(p.left, true, false), right: visit(p.right, true, false) })
-        case 'distinct': return node({ ...p, input: visit(p.input, true, false) })
+        case 'recursive': return node({ ...p, base: visit(p.base, true, false), step: visit(p.step, true, false) })
+        case 'distinct': case 'write': return node({ ...p, input: visit(p.input, true, false) })
         // Column order survives these, so if the parent is strict about it they have to be too.
         case 'sort': case 'topN': case 'limit': case 'filter': case 'window': return node({ ...p, input: visit(p.input, f, optional) })
         default: return mapInputs(p, (c) => visit(c, false, false))
@@ -267,17 +268,17 @@ function neverNull(e: Expr, ids: ReadonlySet<string>): boolean {
     case 'lit': return e.value !== null
     case 'col': return ids.has(e.id)
     case 'neg': case 'cast': return neverNull(e.arg, ids)
-    case 'bin': return e.op !== '/' && e.op !== '%' && neverNull(e.left, ids) && neverNull(e.right, ids)
-    case 'func': return e.name === 'COALESCE' ? e.args.some((a) => neverNull(a, ids)) : e.args.every((a) => neverNull(a, ids))
+    case 'bin': return e.op === 'IS' || e.op === 'IS NOT' || e.op !== '/' && e.op !== '%' && neverNull(e.left, ids) && neverNull(e.right, ids)
+    case 'func': return e.name === 'COALESCE' ? e.args.some((a) => neverNull(a, ids)) : !FUNCTIONS[e.name]?.partial && e.args.every((a) => neverNull(a, ids))
     default: return false
   }
 }
 
-/** Columns that can't be NULL in a plan's output. Tables never change here, so the statistics are proof. */
+/** Columns that can't be NULL in a plan's output. Statistics are worked out again after every change, so here they're proof. */
 function neverNullIds(p: Plan, catalog: Catalog): Set<string> {
   const of = (q: Plan) => neverNullIds(q, catalog)
   switch (p.op) {
-    case 'scan': case 'indexScan': case 'lookup': {
+    case 'scan': case 'indexScan': case 'indexUnion': case 'lookup': {
       const { stats } = catalog.tables.get(p.table)!
       return new Set(p.cols.filter((id) => stats.get(id.slice(p.alias.length + 1))?.nullFraction === 0))
     }
@@ -300,7 +301,7 @@ function neverNullIds(p: Plan, catalog: Catalog): Set<string> {
       const [left, right] = [p.left, p.right].map((side) => ({ ids: of(side), cols: schema(side) }))
       return new Set(p.cols.filter((_, i) => left.ids.has(left.cols[i]) && right.ids.has(right.cols[i])))
     }
-    case 'empty': case 'single': return new Set()
+    case 'empty': case 'single': case 'values': case 'working': case 'recursive': case 'write': return new Set()
     default: return of(p.input)
   }
 }

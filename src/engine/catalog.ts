@@ -1,9 +1,9 @@
-import type { ColType, Row, Value } from './ast.ts'
+import type { Row, StoredType, Value } from './ast.ts'
 import { BPlusTree } from './btree.ts'
 
 export interface Column {
   name: string
-  type: Exclude<ColType, 'NULL' | 'BOOLEAN'>
+  type: StoredType
 }
 
 /** What the optimizer knows about a column without looking at the rows again. */
@@ -26,8 +26,21 @@ export interface Index {
 export interface Table {
   name: string
   columns: Column[]
-  rows: Row[]
+  /** A deleted row leaves a hole, so the numbers of the others never change and indexes can rely on them. */
+  rows: (Row | null)[]
+  /** Rows that are really there. */
+  count: number
   stats: Map<string, ColumnStats>
+}
+
+/** Rows a statement wants to add, replace or remove. Nothing changes until it's committed. */
+export interface Change {
+  type: 'insert' | 'update' | 'delete'
+  table: string
+  /** The columns an update sets. */
+  columns: string[]
+  /** For inserts, whole rows. For updates, a row number and the new values. For deletes, a row number. */
+  rows: Row[]
 }
 
 export class Catalog {
@@ -35,8 +48,48 @@ export class Catalog {
   indexes: Index[] = []
 
   addTable(name: string, columns: Column[], rows: Row[]) {
-    const stats = new Map(columns.map((c, i) => [c.name, analyzeColumn(rows, i)]))
-    this.tables.set(name, { name, columns, rows, stats })
+    const table: Table = { name, columns, rows: [...rows], count: rows.length, stats: new Map() }
+    analyzeTable(table)
+    this.tables.set(name, table)
+  }
+
+  dropTable(name: string) {
+    this.tables.delete(name)
+    this.indexes = this.indexes.filter((i) => i.table !== name)
+  }
+
+  dropIndex(name: string) {
+    const before = this.indexes.length
+    this.indexes = this.indexes.filter((i) => i.name !== name)
+    return this.indexes.length < before
+  }
+
+  /** Carry out a change: the rows, every index on the table, and the statistics. */
+  commit(change: Change) {
+    const table = this.tables.get(change.table)!
+    const indexes = this.indexes.filter((i) => i.table === table.name).map((i) => ({ tree: i.tree, at: table.columns.findIndex((c) => c.name === i.column) }))
+    const replace = (id: number, next: Row | null) => {
+      const old = table.rows[id] ?? null
+      table.rows[id] = next
+      for (const { tree, at } of indexes) {
+        const [before, after] = [old?.[at] ?? null, next?.[at] ?? null]
+        if (before === after) continue
+        if (before !== null) tree.delete(before, id)
+        if (after !== null) tree.insert(after, id)
+      }
+      table.count += (next ? 1 : 0) - (old ? 1 : 0)
+    }
+    if (change.type === 'insert') for (const row of change.rows) replace(table.rows.length, row)
+    else if (change.type === 'delete') for (const [id] of change.rows) replace(id as number, null)
+    else {
+      const targets = change.columns.map((name) => table.columns.findIndex((c) => c.name === name))
+      for (const [id, ...values] of change.rows) {
+        const next = [...table.rows[id as number]!]
+        targets.forEach((at, i) => (next[at] = values[i]))
+        replace(id as number, next)
+      }
+    }
+    analyzeTable(table)
   }
 
   createIndex(table: string, column: string) {
@@ -47,7 +100,7 @@ export class Catalog {
     if (existing) return existing
     const tree = new BPlusTree()
     t.rows.forEach((row, i) => {
-      const key = row[at]
+      const key = row?.[at] ?? null
       if (key !== null) tree.insert(key, i)
     })
     const index = { name: `idx_${table}_${column}`, table, column, tree }
@@ -67,6 +120,11 @@ export class Catalog {
     for (const w of wanted) copy.createIndex(w.table, w.column)
     return copy
   }
+}
+
+function analyzeTable(table: Table) {
+  const rows = table.rows.filter((r) => r !== null)
+  table.stats = new Map(table.columns.map((c, i) => [c.name, analyzeColumn(rows, i)]))
 }
 
 const COMMON_VALUES = 12

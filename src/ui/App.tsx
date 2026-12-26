@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { EXAMPLES } from '../data/examples.ts'
-import { COLUMNS, DEFAULT_INDEXES, ROW_COUNTS } from '../data/tiffin.ts'
+import { DEFAULT_INDEXES } from '../data/tiffin.ts'
 import { RULES } from '../engine/index.ts'
 import type { Analysis, RuleId, TracedStep } from '../engine/index.ts'
 import { Editor } from './Editor.tsx'
@@ -13,26 +13,44 @@ const same = (a: IndexKey, b: IndexKey) => a.table === b.table && a.column === b
 
 export function App() {
   const [sql, setSql] = useState(EXAMPLES[0].sql)
-  const [ran, setRan] = useState(EXAMPLES[0].sql)
-  const [indexes, setIndexes] = useState<IndexKey[]>(DEFAULT_INDEXES)
+  /** The last statement that was run, and how many times something has been run. */
+  const [ran, setRan] = useState({ sql: EXAMPLES[0].sql, n: 0 })
   const [disabled, setDisabled] = useState<RuleId[]>([])
   const [stage, setStage] = useState<TracedStep['id']>('written')
-  const { analysis, error, busy, run } = useEngine()
+  const { result, state, setState, error, busy, send } = useEngine((table) => runQuery(`SELECT *\nFROM ${table}\nLIMIT 20`, false))
+  const { tables, indexes } = state
+  const analysis = result?.analysis ?? null
 
-  useEffect(() => run({ sql: ran, indexes, disabled }), [run, ran, indexes, disabled])
-
-  const runQuery = (text: string) => {
+  /** Only the Run button applies changes. Picking an example or trying an index just shows the plan. */
+  const runQuery = (text: string, apply: boolean) => {
+    setSql(text)
     setStage('written')
-    setRan(text)
-    if (text === ran) run({ sql: text, indexes, disabled })
+    setRan(({ n }) => ({ sql: text, n: n + 1 }))
+    send({ type: 'run', sql: text, indexes, disabled, apply })
   }
+  // What changed is about the final plan, so go there and run the same query again.
+  const again = (change: { indexes?: IndexKey[]; disabled?: RuleId[] }) => {
+    setStage('prune')
+    send({ type: 'run', sql: ran.sql, indexes, disabled, apply: false, ...change })
+  }
+  useEffect(() => send({ type: 'run', sql: EXAMPLES[0].sql, indexes: state.indexes, disabled: [], apply: false }), [send])
+
   const toggleIndex = (key: IndexKey) => {
-    setStage('prune') // changing an index is about the final plan, so go there
-    setIndexes((all) => (all.some((i) => same(i, key)) ? all.filter((i) => !same(i, key)) : [...all, key]))
+    const next = indexes.some((i) => same(i, key)) ? indexes.filter((i) => !same(i, key)) : [...indexes, key]
+    setState({ tables, indexes: next })
+    again({ indexes: next })
   }
   const toggleRule = (id: RuleId) => {
-    setStage('prune')
-    setDisabled((all) => (all.includes(id) ? all.filter((r) => r !== id) : [...all, id]))
+    const next = disabled.includes(id) ? disabled.filter((r) => r !== id) : [...disabled, id]
+    setDisabled(next)
+    again({ disabled: next })
+  }
+  const reset = () => {
+    send({ type: 'reset' })
+    setSql(EXAMPLES[0].sql)
+    setStage('written')
+    setRan(({ n }) => ({ sql: EXAMPLES[0].sql, n: n + 1 }))
+    send({ type: 'run', sql: EXAMPLES[0].sql, indexes: DEFAULT_INDEXES, disabled, apply: false })
   }
 
   const steps = analysis?.steps ?? []
@@ -53,9 +71,7 @@ export function App() {
               id="example"
               value={EXAMPLES.findIndex((e) => e.sql === sql)}
               onChange={(e) => {
-                const example = EXAMPLES[Number(e.target.value)]
-                setSql(example.sql)
-                runQuery(example.sql)
+                runQuery(EXAMPLES[Number(e.target.value)].sql, false)
               }}
             >
               <option value={-1} disabled>Your own query</option>
@@ -66,15 +82,15 @@ export function App() {
               ))}
             </select>
           </label>
-          <Editor sql={sql} onChange={setSql} onRun={() => runQuery(sql)} error={error} busy={busy} />
+          <Editor sql={sql} onChange={setSql} onRun={() => runQuery(sql, true)} error={error} busy={busy} />
         </section>
 
         <div className="answer" aria-busy={busy}>
           {analysis ? (
             <>
-              <Verdict steps={steps} />
+              <Verdict analysis={analysis} done={result!.message} />
               <Stages steps={steps} at={at} onPick={(i) => setStage(steps[i].id)} />
-              <Film key={ran} step={steps[at]} before={steps[at - 1]}>
+              <Film key={ran.n} step={steps[at]} before={steps[at - 1]}>
                 <nav aria-label="Step through">
                   <button disabled={at === 0} onClick={() => setStage(steps[at - 1].id)}>Back</button>
                   <button disabled={at === steps.length - 1} onClick={() => setStage(steps[at + 1].id)}>
@@ -83,10 +99,12 @@ export function App() {
                 </nav>
               </Film>
               <Advice analysis={analysis} onAdd={toggleIndex} />
-              <Results analysis={analysis} />
+              {analysis.kind === 'query' && <Results analysis={analysis} />}
             </>
           ) : (
-            <div className="film waiting">{error ? 'Fix the query to see its plan.' : 'Developing…'}</div>
+            <div className="film waiting">
+              {error ? 'Fix the query to see its plan.' : result?.message ?? (result ? 'This changes tables or indexes, so it has no plan. Press Run query to do it.' : 'Developing…')}
+            </div>
           )}
         </div>
 
@@ -94,9 +112,9 @@ export function App() {
           <section>
             <h2>Tables</h2>
             <p>Tap a column to add or drop its index.</p>
-            {Object.entries(COLUMNS).map(([table, columns]) => (
+            {tables.map(({ name: table, columns, count: n }) => (
               <div className="table" key={table}>
-                <h3>{table} <small>{rows(ROW_COUNTS[table])}</small></h3>
+                <h3>{table} <small>{rows(n)}</small></h3>
                 <div className="chips">
                   {columns.map(({ name }) => {
                     const key = { table, column: name }
@@ -110,6 +128,8 @@ export function App() {
                 </div>
               </div>
             ))}
+            <FilePicker onPick={(name, text) => send({ type: 'csv', name, text })} />
+            <button className="plain" onClick={reset}>Put the sample data back</button>
           </section>
           <section>
             <h2>Optimizer rules</h2>
@@ -132,16 +152,40 @@ export function App() {
   )
 }
 
-function Verdict({ steps }: { steps: TracedStep[] }) {
+/** Loads a CSV file as a table. The file is read in the browser and goes no further. */
+function FilePicker({ onPick }: { onPick: (name: string, text: string) => void }) {
+  const input = useRef<HTMLInputElement>(null)
+  return (
+    <>
+      <input
+        ref={input}
+        id="csv"
+        type="file"
+        accept=".csv,text/csv"
+        hidden
+        onChange={async (e) => {
+          const file = e.target.files?.[0]
+          e.target.value = '' // so the same file can be picked again
+          if (file) onPick(file.name, await file.text())
+        }}
+      />
+      <button className="plain" onClick={() => input.current?.click()}>Add your own table from a CSV file</button>
+    </>
+  )
+}
+
+function Verdict({ analysis, done }: { analysis: Analysis; done: string | null }) {
+  const { steps, kind } = analysis
   const [first, last] = [steps[0], steps[steps.length - 1]]
   const times = first.work / Math.max(1, last.work)
+  const same = kind === 'query' ? 'Same answer' : 'Same change'
   const headline = () => {
     if (last.stopped) return 'Still too slow, even optimized'
     if (last.work === 0) return 'Answered without reading a single row'
-    if (first.stopped) return `Same answer, at least ${count(times)} times less work`
-    if (times >= 10) return `Same answer, ${count(times)} times less work`
-    if (times >= 1.15) return `Same answer, ${times.toFixed(1)} times less work`
-    return 'This query was already lean'
+    if (first.stopped) return `${same}, at least ${count(times)} times less work`
+    if (times >= 10) return `${same}, ${count(times)} times less work`
+    if (times >= 1.15) return `${same}, ${times.toFixed(1)} times less work`
+    return kind === 'query' ? 'This query was already lean' : 'This change was already lean'
   }
   return (
     <div className="verdict">
@@ -150,6 +194,7 @@ function Verdict({ steps }: { steps: TracedStep[] }) {
         {first.stopped ? <>As written, it was stopped after <b>{count(first.work)}</b> row operations. </> : <>As written, it takes <b>{count(first.work)}</b> row operations. </>}
         {last.stopped ? 'So was the optimized plan. Add a filter, a join condition or an index.' : <>Optimized, it takes <b>{count(last.work)}</b>.</>}
       </p>
+      {kind !== 'query' && !last.stopped && <p className="outcome">{done ?? 'Nothing has changed yet. Press Run query to do it.'}</p>}
     </div>
   )
 }

@@ -14,6 +14,9 @@ export interface Estimate {
 /** Used when there is nothing better to go on. */
 const GUESS = { equal: 0.05, other: 1 / 3 }
 
+/** A guess at how many rounds a recursive query takes. */
+const ROUNDS = 10
+
 const clamp = (n: number) => Math.min(1, Math.max(0, n))
 
 /** `column <op> constant`, whichever way round it was written. */
@@ -33,6 +36,8 @@ export class Estimator {
   aliases = new Map<string, string>()
   /** Computed column id → the expression behind it. */
   computed = new Map<string, Expr>()
+  /** Rows each round of a recursive query is expected to start from. */
+  private rounds = new Map<string, number>()
 
   constructor(catalog: Catalog, query: Plan) {
     this.catalog = catalog
@@ -46,8 +51,8 @@ export class Estimator {
       else if (p.op === 'project') for (const i of p.items) this.computed.set(i.id, i.expr)
       else if (p.op === 'aggregate') {
         for (const k of p.keys) if (k.expr.kind !== 'col' || k.expr.id !== k.id) this.computed.set(k.id, k.expr)
-      } else if (p.op === 'append' || p.op === 'setOp') {
-        const from = schema(p.left)
+      } else if (p.op === 'append' || p.op === 'setOp' || p.op === 'recursive') {
+        const from = schema(p.op === 'recursive' ? p.base : p.left)
         p.cols.forEach((id, i) => this.computed.set(id, { kind: 'col', id: from[i], name: id, type: 'NULL' }))
       }
     }
@@ -117,8 +122,9 @@ export class Estimator {
       if (stats?.bounds.length) return sampled(e, columns[0], stats)
     }
     if (e.kind === 'bin' && e.op === '=') {
-      const distinct = Math.max(this.distinct(e.left), this.distinct(e.right))
-      return Number.isFinite(distinct) ? 1 / Math.max(1, distinct) : GUESS.equal
+      // If only one side is known, such as when the other comes from a recursive query, go by that one.
+      const known = [this.distinct(e.left), this.distinct(e.right)].filter(Number.isFinite)
+      return known.length ? 1 / Math.max(1, ...known) : GUESS.equal
     }
     return e.kind === 'bin' && e.op === '<>' ? 1 - GUESS.equal : GUESS.other
   }
@@ -147,7 +153,7 @@ export class Estimator {
     const [column, ...others] = columnsOf(e)
     if (!column || others.length || !Number.isFinite(all)) return all
     const filters = [...walk(input)]
-      .flatMap((p) => (p.op === 'filter' ? [p.pred] : p.op === 'indexScan' ? [p.cond, p.filter] : p.op === 'scan' || p.op === 'lookup' ? [p.filter] : []))
+      .flatMap((p) => (p.op === 'filter' ? [p.pred] : p.op === 'indexScan' ? [p.cond, p.filter] : p.op === 'scan' || p.op === 'lookup' || p.op === 'indexUnion' ? [p.filter] : []))
       .flatMap(splitAnd)
       .filter((f) => [...columnsOf(f)].join() === column)
     return filters.length ? Math.max(1, all * this.selectivity(joinAnd(filters))) : all
@@ -164,8 +170,8 @@ export class Estimator {
     let total = 1
     for (const [alias, combined] of byTable) {
       const table = this.aliases.get(alias)
-      const own = [...walk(input)].find((p) => (p.op === 'scan' || p.op === 'indexScan' || p.op === 'lookup') && p.alias === alias)
-      const kept = own?.op === 'indexScan' ? this.selectivity(own.cond) * this.selectivity(own.filter) : own?.op === 'scan' || own?.op === 'lookup' ? this.selectivity(own.filter) : 1
+      const own = [...walk(input)].find((p) => (p.op === 'scan' || p.op === 'indexScan' || p.op === 'indexUnion' || p.op === 'lookup') && p.alias === alias)
+      const kept = own?.op === 'indexScan' ? this.selectivity(own.cond) * this.selectivity(own.filter) : own?.op === 'scan' || own?.op === 'indexUnion' || own?.op === 'lookup' ? this.selectivity(own.filter) : 1
       total *= table ? Math.min(combined, Math.max(1, this.tableRows(table) * kept)) : combined
     }
     return distinctAmong(rows, total)
@@ -174,7 +180,7 @@ export class Estimator {
   // ── whole plans ──────────────────────────────────────────────────
 
   tableRows(table: string) {
-    return this.catalog.tables.get(table)!.rows.length
+    return this.catalog.tables.get(table)!.count
   }
   treeHeight(table: string, column: string) {
     return this.catalog.findIndex(table, column)?.tree.height ?? 1
@@ -204,6 +210,29 @@ export class Estimator {
           const entries = n * this.selectivity(p.cond)
           return done(atLeastOne(entries * this.selectivity(p.filter), n), entries + this.treeHeight(p.table, p.column) * (p.points?.length ?? 1))
         }
+        case 'indexUnion': {
+          const n = this.tableRows(p.table)
+          const entries = p.ranges.reduce((sum, r) => sum + n * this.selectivity(r.cond) + this.treeHeight(p.table, r.column) * (r.points?.length ?? 1), 0)
+          return done(atLeastOne(n * this.selectivity(p.filter), n), entries)
+        }
+        case 'values': return done(p.rows.length, 0)
+        case 'working': {
+          // How long a recursive query goes on can't be known in advance. Its rows are guessed where it starts.
+          const n = this.rounds.get(p.key) ?? 1
+          return done(n, n)
+        }
+        case 'recursive': {
+          const base = visit(p.base, 1, runs)
+          this.rounds.set(p.key, base)
+          const step = visit(p.step, 1, runs * ROUNDS)
+          const total = base + step * ROUNDS
+          return done(total, total)
+        }
+        case 'write': {
+          const n = visit(p.input, 1, runs)
+          const touched = this.catalog.indexes.filter((i) => i.table === p.table && (p.type !== 'update' || p.columns.includes(i.column)))
+          return done(n, n + touched.reduce((sum, i) => sum + n * (i.tree.height + 1) * (p.type === 'update' ? 2 : 1), 0))
+        }
         case 'lookup': throw new Error('Lookups are estimated with their join')
         case 'filter': {
           const n = visit(p.input, share, runs)
@@ -222,6 +251,11 @@ export class Estimator {
         }
         case 'join': {
           const left = visit(p.left, share, runs)
+          if (p.pair) {
+            const plain = splitAnd(p.on).filter((c) => ![...columnsOf(c)].some((id) => p.pair!.some((s) => s.id === id)))
+            const pairs = left * (p.right.op === 'lookup' ? this.tableRows(p.right.table) : visit(p.right, 1, runs)) * this.selectivity(joinAnd(plain))
+            for (const s of p.pair) visit(s.sub, 1, runs * share * pairs)
+          }
           if (p.algo === 'index' && p.right.op === 'lookup') {
             const inner = p.right
             const cost = this.indexJoinCost(left, inner, p.type)
@@ -261,7 +295,11 @@ export class Estimator {
         }
         case 'window': {
           const n = visit(p.input, 1, runs)
-          const again = p.fns.reduce((sum, { frame: { start, end } }) => sum + (start.kind === 'unbounded' ? 0 : Math.min(n, end.offset - start.offset)), 0)
+          // How many rows a sliding frame holds. RANGE counts in values and GROUPS in ties, so work out how many rows those are.
+          const key = p.order[0] && this.stats(p.order[0].expr.kind === 'col' ? p.order[0].expr.id : '')
+          const [low, high] = [key?.bounds[0], key?.bounds.at(-1)]
+          const perUnit = { rows: 1, groups: n / Math.max(1, key?.distinct ?? n), range: typeof low === 'number' && typeof high === 'number' && high > low ? n / (high - low) : 1 }
+          const again = p.fns.reduce((sum, { frame: { unit, start, end } }) => sum + (start.kind === 'unbounded' ? 0 : Math.min(n, (end.offset - start.offset) * perUnit[unit])), 0)
           return done(n, n + sortWork(n) + n * again, false)
         }
         case 'sort': {
