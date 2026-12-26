@@ -18,8 +18,8 @@
   --text: 'Barlow', system-ui, sans-serif;
   --narrow: 'Barlow Semi Condensed', 'Barlow', system-ui, sans-serif;
   --mono: 'Red Hat Mono', ui-monospace, monospace;
-  /* The only side padding on the page. */
-  --edge: clamp(16px, 2vw, 40px);
+  /* The only side padding on the page. It grows with the window, and very wide windows keep the content to 1680px. */
+  --edge: max(clamp(18px, 5.2vw, 112px), (100% - 1680px) / 2);
   --gap: clamp(32px, 4.4vw, 88px);
 }
 :root[data-theme='light'] { color-scheme: light; }
@@ -28,6 +28,8 @@
 body { margin: 0; background: var(--panel); color: var(--ink); font: 400 clamp(16px, 13.6px + 0.2vw, 18px)/1.5 var(--text); overflow-x: clip; }
 h1, h2, h3, p, ul, dl, dd { margin: 0; }
 h1, h2, h3 { font-family: var(--narrow); font-weight: 600; line-height: 1.12; }
+/* Without this, the fonts draw -- as one long dash, and copied commands look wrong. */
+code, .paper { font-variant-ligatures: none; }
 code { font-family: var(--mono); font-size: 0.88em; overflow-wrap: anywhere; }
 button, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
@@ -56,7 +58,12 @@ header nav :is(a, button):hover { color: var(--blue); }
 .band, .film { scroll-margin-top: 0; }
 [aria-busy='true'] :is(.answer, .work, .film, .advice) { opacity: 0.75; transition: opacity 0.2s 0.25s; }
 
-/* The question */
+/* The database and the question */
+.source { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 0 10px; margin-bottom: 6px; }
+.source .plain { min-height: 54px; margin-bottom: 12px; font-weight: 600; }
+.loaded { margin: -4px 0 16px; color: var(--soft); font-size: 0.94em; }
+.loaded ul { margin-top: 6px; padding-inline-start: 18px; max-height: 9.2em; overflow-y: auto; }
+.ask > .error { margin: -4px 0 14px; }
 .examples { display: grid; gap: 4px; margin-bottom: 12px; }
 .examples span { font-size: 0.94em; color: var(--soft); }
 .examples select { width: 100%; min-height: 54px; padding: 0 10px; border: 1px solid var(--ink); border-radius: 3px; background: var(--sheet); font: 600 clamp(16px, 14px + 0.5vw, 22px)/1.2 var(--narrow); text-overflow: ellipsis; }
@@ -182,6 +189,14 @@ figcaption { margin-bottom: 14px; max-width: 72ch; color: var(--soft); font-size
 .advice .rows p { flex: 1 1 260px; }
 .advice button { min-height: 44px; padding: 0 18px; border: 1px solid var(--ink); border-radius: 3px; background: none; font-weight: 600; }
 .advice button:hover { background: var(--ink); color: var(--panel); }
+details { color: var(--soft); }
+summary { min-height: 44px; display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 600; cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ''; width: 7px; height: 7px; margin-inline: 2px 1px; border: solid currentColor; border-width: 0 2px 2px 0; rotate: -45deg; transition: rotate 0.2s; }
+[open] > summary::before { rotate: 45deg; }
+details dl { margin-block: 12px; }
+details dt { color: var(--ink); font-weight: 600; }
+details dd { margin-bottom: 8px; }
 .onward { display: grid; gap: 4px; width: 100%; padding: clamp(20px, 2.4vw, 44px) var(--edge); border: 0; background: #1f6483; color: #fff; text-align: start; transition: background 0.2s; }
 .onward:hover { background: #17536e; }
 .onward:focus-visible { outline: 3px solid #fff; outline-offset: -6px; }
@@ -202,6 +217,9 @@ figcaption { margin-bottom: 14px; max-width: 72ch; color: var(--soft); font-size
 .chips [aria-pressed='true'] { background: var(--blue-wash); border-color: var(--blue); color: light-dark(#0d4059, #d3edf8); }
 .tick { width: 12px; height: 12px; margin-inline-end: 5px; vertical-align: -1px; }
 .tick path { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+.drop { position: fixed; inset: 0; z-index: 1; display: grid; place-content: center; background: color-mix(in srgb, var(--panel) 82%, transparent); pointer-events: none; }
+.drop p { padding: 28px 44px; border: 2px dashed var(--blue); border-radius: 3px; background: var(--panel); font: 600 clamp(24px, 3vw, 44px)/1.2 var(--narrow); }
 
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px var(--gap); padding: 24px var(--edge) 32px; border-top: 1px solid var(--line); color: var(--soft); font-size: 0.94em; }
 

@@ -1,5 +1,6 @@
 import type { Row, StoredType, Value } from './ast.ts'
 import { BPlusTree } from './btree.ts'
+import { plainName } from './names.ts'
 
 export interface Column {
   name: string
@@ -46,6 +47,11 @@ export interface Change {
 export class Catalog {
   tables = new Map<string, Table>()
   indexes: Index[] = []
+
+  /** Finds a table by its name, or by the way that name was written before it was loaded: `Order Details`. */
+  find(name: string) {
+    return this.tables.get(name) ?? this.tables.get(plainName(name))
+  }
 
   addTable(name: string, columns: Column[], rows: Row[]) {
     const table: Table = { name, columns, rows: [...rows], count: rows.length, stats: new Map() }

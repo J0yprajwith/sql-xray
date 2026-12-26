@@ -1,13 +1,9 @@
 import { SqlError } from './ast.ts'
+import { RESERVED } from './names.ts'
 import type { AggFn, BinOp, Body, ColType, CommonTable, Expr, Frame, FrameEdge, JoinClause, OrderItem, Query, Select, SelectItem, SetOperator, Statement, StoredType, Subquery, TableRef, Values } from './ast.ts'
 import { tokenize } from './lexer.ts'
 import type { Token } from './lexer.ts'
 
-/** Words that can't be used as a bare alias, because they start the next clause. */
-const RESERVED = new Set(
-  `select from where group having order limit offset join inner left right full cross outer on as and or not in is null
-   like between case when then else end distinct by asc desc union intersect except using natural with exists values set returning window filter over`.split(/\s+/),
-)
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'TOTAL', 'GROUP_CONCAT', 'STRING_AGG'])
 const CAST_TYPES: Record<string, ColType> = {
   INT: 'INTEGER', INTEGER: 'INTEGER', BIGINT: 'INTEGER', REAL: 'REAL', FLOAT: 'REAL', DOUBLE: 'REAL', TEXT: 'TEXT', VARCHAR: 'TEXT',
@@ -86,6 +82,7 @@ class Parser {
       this.i++
       return t
     }
+    if (t.type === 'word') throw new SqlError(`Expected ${what}, but ${t.text} is a word SQL uses itself. If it is a name, put it in double quotes: "${t.text}".`, t.pos)
     return this.fail(what)
   }
 

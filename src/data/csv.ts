@@ -1,13 +1,13 @@
 import type { Row, StoredType } from '../engine/ast.ts'
 import type { Column } from '../engine/catalog.ts'
+import { plainName } from '../engine/names.ts'
 
-export class CsvError extends Error {}
+import { MAX_ROWS, OpenError } from './database.ts'
 
-/** More than this and a plan that compares every pair would never finish. */
-export const MAX_ROWS = 50_000
+export class CsvError extends OpenError {}
 
 /** Split CSV text into fields, following RFC 4180: quotes can hold commas, line breaks and doubled quotes. */
-export function splitCsv(text: string): string[][] {
+export function splitCsv(text: string, separator = ','): string[][] {
   const rows: string[][] = []
   let row: string[] = []
   let field = ''
@@ -29,7 +29,7 @@ export function splitCsv(text: string): string[][] {
     } else if (c === '"' && start) {
       quoted = true
       start = false
-    } else if (c === ',') endField()
+    } else if (c === separator) endField()
     else if (c === '\n') endRow()
     else if (c !== '\r' || text[i + 1] !== '\n') {
       field += c
@@ -41,12 +41,6 @@ export function splitCsv(text: string): string[][] {
   return rows
 }
 
-/** A name SQL can use without quotes: letters, digits and underscores, not starting with a digit. */
-export function sqlName(raw: string, fallback: string): string {
-  const name = raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
-  return !name ? fallback : /^\d/.test(name) ? `_${name}` : name
-}
-
 function typeOf(values: string[]): StoredType {
   const filled = values.filter((v) => v !== '')
   if (!filled.length) return 'TEXT'
@@ -56,21 +50,24 @@ function typeOf(values: string[]): StoredType {
 }
 
 /** Turn a CSV file into a table. The first line names the columns, and empty fields become NULL. */
-export function readCsv(text: string): { columns: Column[]; rows: Row[] } {
-  const [header, ...body] = splitCsv(text)
+export function readCsv(text: string): { columns: Column[]; rows: Row[]; total: number } {
+  // Excel uses semicolons in countries that write 1,5 for one and a half, and some programs use tabs.
+  const line = text.slice(0, text.indexOf('\n') < 0 ? undefined : text.indexOf('\n')).replace(/"[^"]*"/g, '')
+  const separator = [',', ';', '\t', '|'].map((s) => [line.split(s).length, s] as const).reduce((a, b) => (b[0] > a[0] ? b : a))[1]
+  const [header, ...all] = splitCsv(text, separator)
+  const body = all.slice(0, MAX_ROWS)
   if (!header) throw new CsvError('This file is empty.')
   if (!body.length) throw new CsvError('This file has column names but no rows.')
-  if (body.length > MAX_ROWS) throw new CsvError(`This file has ${body.length.toLocaleString('en-US')} rows. The limit is ${MAX_ROWS.toLocaleString('en-US')}.`)
   const uneven = body.findIndex((r) => r.length !== header.length)
   if (uneven >= 0) throw new CsvError(`Row ${uneven + 1} has ${body[uneven].length} fields, but there are ${header.length} columns.`)
   const names: string[] = []
   header.forEach((raw, i) => {
-    const wanted = sqlName(raw, `column${i + 1}`)
+    const wanted = plainName(raw, `column${i + 1}`)
     let name = wanted
     for (let n = 2; names.includes(name); n++) name = `${wanted}_${n}`
     names.push(name)
   })
   const columns = names.map((name, i): Column => ({ name, type: typeOf(body.map((r) => r[i])) }))
   const rows = body.map((r) => r.map((v, i) => (v === '' ? null : columns[i].type === 'TEXT' ? v : Number(v))))
-  return { columns, rows }
+  return { columns, rows, total: all.length }
 }

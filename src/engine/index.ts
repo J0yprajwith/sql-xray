@@ -8,6 +8,7 @@ import type { Estimate } from './estimate.ts'
 import { BudgetError, execute } from './executor.ts'
 import type { NodeStats } from './executor.ts'
 import { columnsOf, show, splitAnd } from './expr.ts'
+import { plainName } from './names.ts'
 import { optimize } from './optimizer.ts'
 import type { RuleId, Step } from './optimizer.ts'
 import { parse, parseStatement } from './parser.ts'
@@ -17,6 +18,7 @@ import type { Plan } from './plan.ts'
 export { Catalog } from './catalog.ts'
 export type { Change } from './catalog.ts'
 export { SqlError } from './ast.ts'
+export { plainName, written } from './names.ts'
 export { RULES } from './optimizer.ts'
 export type { RuleId } from './optimizer.ts'
 export type { Plan } from './plan.ts'
@@ -131,14 +133,17 @@ export function describeChange({ type, table, rows }: Change): string {
   return type === 'insert' ? `Added ${what} to ${table}.` : type === 'update' ? `Changed ${what} in ${table}.` : `Deleted ${what} from ${table}.`
 }
 
-function define(s: Definition, catalog: Catalog): string {
+function define(statement: Definition, catalog: Catalog): string {
+  const s = { ...statement }
+  if ('table' in s && !catalog.tables.has(s.table)) s.table = plainName(s.table)
+  if (s.kind === 'createIndex' && !catalog.tables.get(s.table)?.columns.some((c) => c.name === s.column)) s.column = plainName(s.column)
   switch (s.kind) {
     case 'createTable': {
       if (catalog.tables.has(s.table)) {
         if (s.ifNotExists) return `${s.table} is already there, so nothing changed.`
         throw new SqlError(`There's already a table called ${s.table}.`, s.pos)
       }
-      if (!s.source) return catalog.addTable(s.table, s.columns!, []), `Created ${s.table}. It's empty.`
+      if (!s.source) return catalog.addTable(s.table, s.columns!.map((c) => ({ ...c, name: plainName(c.name) })), []), `Created ${s.table}. It's empty.`
       const bound = bind(s.source, catalog)
       const { rows } = execute(optimize(bound.plan, catalog).at(-1)!.plan, catalog)
       const names = bound.output.map((c) => c.name.toLowerCase())

@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { EXAMPLES } from '../data/examples.ts'
-import { DEFAULT_INDEXES } from '../data/tiffin.ts'
-import { RULES } from '../engine/index.ts'
+import { RULES, written } from '../engine/index.ts'
 import type { Analysis, RuleId, TracedStep } from '../engine/index.ts'
 import { Editor } from './Editor.tsx'
 import { Film, Prose } from './Film.tsx'
 import { count, rows } from './describe.ts'
-import type { IndexKey } from './protocol.ts'
+import type { DatabaseId, IndexKey } from './protocol.ts'
 import { useEngine } from './useEngine.ts'
 
 const same = (a: IndexKey, b: IndexKey) => a.table === b.table && a.column === b.column
 const OWN = -1
+/** With more tables than this, the page lists the first few and offers the rest. */
+const MANY = 12
 
 /** Something the reader switched on or off, and how much work the plan took before that. */
 interface Tweak {
@@ -20,7 +21,7 @@ interface Tweak {
 }
 
 export function App() {
-  /** Position in EXAMPLES. It stays the same while the reader edits the query. */
+  /** Position in the list of questions. It stays the same while the reader edits the query. */
   const [example, setExample] = useState(0)
   const [sql, setSql] = useState(EXAMPLES[0].sql)
   /** The last statement that was run, and how many times something has been run. */
@@ -31,26 +32,40 @@ export function App() {
   const top = useRef<HTMLElement>(null)
   const answer = useRef<HTMLDivElement>(null)
   const verdict = useRef<HTMLDivElement>(null)
-  const { result, state, setState, error, busy, send } = useEngine((table) => openTable(table))
+  const [allTables, setAllTables] = useState(false)
+  const { result, state, setState, database, error, fileError, busy, send } = useEngine({
+    onAdded: (table) => openTable(table),
+    onOpened: ({ questions }, fresh) => {
+      setAllTables(false)
+      setDisabled([])
+      setExample(questions.length ? 0 : OWN)
+      runQuery(questions[0]?.sql ?? `SELECT *\nFROM ${written(fresh.tables[0].name)}\nLIMIT 20`, false, fresh.indexes, [])
+    },
+  })
+  const { questions, labels } = database
+  const label = (name: string) => labels[name] ?? name
+  const inSql = (name: string) => (written(name) === name ? label(name) : written(name))
+  const [opened, setOpened] = useState<string | null>(null)
+  if (database.id === 'own' && opened !== database.title) setOpened(database.title)
   const { tables, indexes } = state
   const analysis = result?.analysis ?? null
 
   /** Only the Run button applies changes. Picking an example or trying an index just shows the plan. */
-  const runQuery = (text: string, apply: boolean) => {
+  const runQuery = (text: string, apply: boolean, using = indexes, off = disabled) => {
     setSql(text)
     setStage('written')
     setTweak(null)
     setRan(({ n }) => ({ sql: text, n: n + 1 }))
-    send({ type: 'run', sql: text, indexes, disabled, apply })
+    send({ type: 'run', sql: text, indexes: using, disabled: off, apply })
   }
   const pick = (i: number) => {
     setExample(i)
     if (i === OWN) setSql('')
-    else runQuery(EXAMPLES[i].sql, false)
+    else runQuery(questions[i].sql, false)
   }
   const openTable = (table: string) => {
     setExample(OWN)
-    runQuery(`SELECT *\nFROM ${table}\nLIMIT 20`, false)
+    runQuery(`SELECT *\nFROM ${inSql(table)}\nLIMIT 20`, false)
     show(answer.current)
   }
   /** Runs the same query again and goes to the step where the change shows. If there's no such step, that's the final plan. */
@@ -78,22 +93,20 @@ export function App() {
     setDisabled([])
     again('rule', 'With every optimization switched on', { disabled: [] })
   }
-  const reset = () => {
-    send({ type: 'reset' })
-    setDisabled([])
-    setExample(0)
-    setSql(EXAMPLES[0].sql)
-    setStage('written')
-    setTweak(null)
-    setRan(({ n }) => ({ sql: EXAMPLES[0].sql, n: n + 1 }))
-    send({ type: 'run', sql: EXAMPLES[0].sql, indexes: DEFAULT_INDEXES, disabled: [], apply: false })
+  const openFiles = (files: File[]) => {
+    if (!files.length) return
+    show(top.current)
+    send({ type: 'open', files })
   }
+  const dragging = useDrop(openFiles)
 
   const steps = analysis?.steps ?? []
   const found = steps.findIndex((s) => s.id === stage)
   const at = found >= 0 ? found : steps.length - 1
-  const chosen = EXAMPLES[example] // undefined for a query of their own
-  const next = chosen && EXAMPLES[example + 1]
+  const chosen = questions[example] // undefined for a query of their own
+  const next = chosen && questions[example + 1]
+  const total = tables.reduce((sum, t) => sum + t.count, 0)
+  const listed = allTables ? tables : tables.slice(0, MANY)
 
   /** What the last switch did, repeated next to the switches because the headline may be off the screen. */
   const effect = (kind: Tweak['kind']) => tweak?.kind === kind && !busy && analysis && (
@@ -113,15 +126,38 @@ export function App() {
           <ThemeSwitch />
         </nav>
       </header>
-      <main aria-busy={busy}>
+      <main aria-busy={!!busy}>
         <div className="band split first">
           <section className="ask" aria-label="Your question" ref={top}>
+            <div className="source">
+              <label className="examples">
+                <span>Database</span>
+                <select id="database" value={database.id} onChange={(e) => send({ type: 'switch', to: e.target.value as DatabaseId })}>
+                  <option value="tiffin">Food delivery (sample)</option>
+                  <option value="bank">Banking (sample)</option>
+                  {opened && <option value="own">{opened}</option>}
+                </select>
+              </label>
+              <FilePicker id="open" accept=".db,.db3,.sqlite,.sqlite3,.s3db,.sql,.dump,.csv,.tsv,.txt,.gz" onPick={openFiles}>
+                {busy === 'open' ? 'Opening…' : 'Open your own'}
+              </FilePicker>
+            </div>
+            {fileError?.about === 'open' && <p className="error" role="alert"><Prose text={fileError.message} /></p>}
+            {database.id === 'own' && (
+              <div className="loaded">
+                <p>
+                  {count(tables.length)} table{tables.length === 1 ? '' : 's'}, {rows(total)}. The file stays in this browser tab.
+                  {questions.length > 0 && ' The questions below were written from its tables automatically, so check that they make sense for your data.'}
+                </p>
+                {database.notes.length > 0 && <ul>{database.notes.map((n) => <li key={n}>{n}</li>)}</ul>}
+              </div>
+            )}
             <label className="examples">
               <span>Pick a question</span>
               <select id="example" value={example} onChange={(e) => pick(Number(e.target.value))}>
-                {[...new Set(EXAMPLES.map((e) => e.group))].map((group) => (
+                {[...new Set(questions.map((e) => e.group))].map((group) => (
                   <optgroup key={group} label={group}>
-                    {EXAMPLES.map((e, i) => e.group === group && <option key={e.title} value={i}>{e.title}</option>)}
+                    {questions.map((e, i) => e.group === group && <option key={e.title} value={i}>{e.title}</option>)}
                   </optgroup>
                 ))}
                 <option value={OWN}>Write my own query</option>
@@ -132,7 +168,8 @@ export function App() {
             </p>
             {!chosen && (
               <dl className="crib">
-                {tables.map((t) => <div key={t.name}><dt>{t.name}</dt><dd>{t.columns.map((c) => c.name).join(', ')}</dd></div>)}
+                {tables.slice(0, MANY).map((t) => <div key={t.name}><dt>{inSql(t.name)}</dt><dd>{t.columns.map((c) => inSql(c.name)).join(', ')}</dd></div>)}
+                {tables.length > MANY && <div><dt /><dd>and {count(tables.length - MANY)} more, listed under Tables</dd></div>}
               </dl>
             )}
             <Editor
@@ -141,7 +178,7 @@ export function App() {
               onRun={() => runQuery(sql, true)}
               onUndo={chosen && sql !== chosen.sql ? () => runQuery(chosen.sql, false) : undefined}
               error={error}
-              busy={busy}
+              busy={busy === 'run'}
             />
             {chosen?.tryThis && <p className="try"><b>Try this.</b> {chosen.tryThis}</p>}
           </section>
@@ -149,7 +186,7 @@ export function App() {
             {analysis ? (
               <>
                 {error && <p className="outcome">Your last change has a mistake in it, so this is still the answer to the query before it.</p>}
-                <Answer key={ran.n} analysis={analysis} done={result!.message} />
+                <Answer key={ran.n} analysis={analysis} done={result!.message} label={label} />
               </>
             ) : (
               <p className="outcome">
@@ -216,21 +253,36 @@ export function App() {
             <p><Tick /> has an index</p>
             {effect('index')}
             <div className="actions">
-              <FilePicker onPick={(name, text) => send({ type: 'csv', name, text })} />
-              <button className="plain" onClick={reset}>Start over with the sample data</button>
+              <FilePicker id="add" accept=".csv,.tsv,.txt,text/csv" onPick={(files) => files.length && send({ type: 'add', files })}>
+                {busy === 'add' ? 'Adding…' : 'Add a CSV file as a table'}
+              </FilePicker>
+              <button className="plain" onClick={() => send({ type: 'reset' })}>Undo every change to the data</button>
             </div>
+            {fileError?.about === 'add' && <p className="error" role="alert"><Prose text={fileError.message} /></p>}
+            <details>
+              <summary>How do I open my own database?</summary>
+              <p>Press Open your own at the top, or drop the file anywhere on this page. It's read in your browser and isn't sent anywhere.</p>
+              <dl>
+                <dt>SQLite</dt><dd>Open the .db or .sqlite file itself.</dd>
+                <dt>PostgreSQL</dt><dd><code>pg_dump -f mydb.sql mydb</code></dd>
+                <dt>MySQL, MariaDB</dt><dd><code>mysqldump --result-file=mydb.sql mydb</code></dd>
+                <dt>SQL Server</dt><dd>In Management Studio: Tasks, Generate Scripts, then Schema and data.</dd>
+                <dt>Excel and others</dt><dd>Save each sheet or table as CSV and open them all together.</dd>
+              </dl>
+              <p>It keeps up to 50,000 rows of each table. A web page can't connect to a running database server, so it needs a file.</p>
+            </details>
           </div>
           <div className="rows">
-            {tables.map(({ name: table, columns, count: n }) => (
+            {listed.map(({ name: table, columns, count: n }) => (
               <div className="table" key={table}>
-                <h3>{table} <small>{rows(n)}</small></h3>
+                <h3>{label(table)} <small>{rows(n)}</small></h3>
                 <div className="chips">
                   {columns.map(({ name }) => {
                     const key = { table, column: name }
                     const on = indexes.some((i) => same(i, key))
                     return (
                       <button key={name} aria-pressed={on} aria-label={`Index on ${table}.${name}`} onClick={() => toggleIndex(key)}>
-                        {on && <Tick />}{name}
+                        {on && <Tick />}{label(name)}
                       </button>
                     )
                   })}
@@ -238,6 +290,7 @@ export function App() {
                 <button className="link" aria-label={`See rows of ${table}`} onClick={() => openTable(table)}>See rows</button>
               </div>
             ))}
+            {listed.length < tables.length && <div><button className="link" onClick={() => setAllTables(true)}>Show all {count(tables.length)} tables</button></div>}
           </div>
         </section>
         <section className="band split rules">
@@ -256,8 +309,9 @@ export function App() {
       </main>
       <footer>
         <p>The parser, B+ tree, optimizer and executor are written from scratch and run in this page. Nothing is sent anywhere.</p>
-        <p>Tiffin, the food delivery company in the data, is made up.</p>
+        <p>The food delivery company and the bank in the samples are made up.</p>
       </footer>
+      {dragging && <div className="drop"><p>Drop it to open it</p></div>}
     </>
   )
 }
@@ -298,26 +352,58 @@ function show(part: HTMLElement | null) {
 
 const Tick = () => <svg className="tick" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.5 4.8 9.2 10 3.2" /></svg>
 
-/** Loads a CSV file as a table. The file is read in the browser and goes no further. */
-function FilePicker({ onPick }: { onPick: (name: string, text: string) => void }) {
+/** A button that picks files. They're read in the browser and go no further. */
+function FilePicker({ id, accept, onPick, children }: { id: string; accept: string; onPick: (files: File[]) => void; children: React.ReactNode }) {
   const input = useRef<HTMLInputElement>(null)
   return (
     <>
       <input
         ref={input}
-        id="csv"
+        id={id}
         type="file"
-        accept=".csv,text/csv"
+        accept={accept}
+        multiple
         hidden
-        onChange={async (e) => {
-          const file = e.target.files?.[0]
+        onChange={(e) => {
+          const files = [...(e.target.files ?? [])]
           e.target.value = '' // so the same file can be picked again
-          if (file) onPick(file.name, await file.text())
+          onPick(files)
         }}
       />
-      <button className="plain" onClick={() => input.current?.click()}>Add your own table from a CSV file</button>
+      <button className="plain" onClick={() => input.current?.click()}>{children}</button>
     </>
   )
+}
+
+/** Lets files be dropped anywhere on the page. True while one is being dragged over it. */
+function useDrop(onDrop: (files: File[]) => void) {
+  const [over, setOver] = useState(false)
+  const handler = useRef(onDrop)
+  handler.current = onDrop
+  useEffect(() => {
+    const files = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files')
+    const drag = (e: DragEvent) => {
+      if (!files(e)) return
+      e.preventDefault()
+      setOver(true)
+    }
+    const leave = (e: DragEvent) => !e.relatedTarget && setOver(false)
+    const drop = (e: DragEvent) => {
+      if (!files(e)) return
+      e.preventDefault()
+      setOver(false)
+      handler.current([...e.dataTransfer!.files])
+    }
+    addEventListener('dragover', drag)
+    addEventListener('dragleave', leave)
+    addEventListener('drop', drop)
+    return () => {
+      removeEventListener('dragover', drag)
+      removeEventListener('dragleave', leave)
+      removeEventListener('drop', drop)
+    }
+  }, [])
+  return over
 }
 
 function Verdict({ analysis, tweak }: { analysis: Analysis; tweak: Tweak | null }) {
@@ -435,7 +521,7 @@ const FEW = 5
 const MOST = 50
 
 /** The result of the query, or what became of the change it asked for. */
-function Answer({ analysis, done }: { analysis: Analysis; done: string | null }) {
+function Answer({ analysis, done, label }: { analysis: Analysis; done: string | null; label: (name: string) => string }) {
   const { columns, rows: all, kind, steps } = analysis
   const [open, setOpen] = useState(false)
   const shown = all.slice(0, open ? MOST : FEW)
@@ -454,7 +540,7 @@ function Answer({ analysis, done }: { analysis: Analysis; done: string | null })
       {all.length > 0 && (
         <div className={all.length === 1 && columns.length <= 4 ? 'scroll solo' : 'scroll'} tabIndex={0} role="region" aria-label="Query result">
           <table>
-            <thead><tr>{columns.map((c, i) => <th key={i} className={c.type === 'TEXT' ? '' : 'number'}>{c.name}</th>)}</tr></thead>
+            <thead><tr>{columns.map((c, i) => <th key={i} className={c.type === 'TEXT' ? '' : 'number'}>{label(c.name)}</th>)}</tr></thead>
             <tbody>
               {shown.map((row, i) => (
                 <tr key={i}>

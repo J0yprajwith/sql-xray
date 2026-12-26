@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { EXAMPLES } from '../data/examples.ts'
 import { COLUMNS, DEFAULT_INDEXES, ROW_COUNTS } from '../data/tiffin.ts'
-import type { Reply, Request, State } from './protocol.ts'
+import type { DatabaseInfo, Reply, Request, State } from './protocol.ts'
 import EngineWorker from './worker.ts?worker&inline'
 
 export interface EngineError {
@@ -16,16 +17,26 @@ const START: State = {
   indexes: DEFAULT_INDEXES,
 }
 
+interface Events {
+  /** Files were added as tables. */
+  onAdded: (table: string) => void
+  /** A different database is open now. */
+  onOpened: (database: DatabaseInfo, state: State) => void
+}
+
 /** Sends work to the worker and keeps the newest answer. Older answers that arrive late are ignored. */
-export function useEngine(onLoaded: (table: string) => void) {
+export function useEngine(events: Events) {
   const worker = useRef<Worker | null>(null)
   const latest = useRef(0)
-  const loaded = useRef(onLoaded)
-  loaded.current = onLoaded
+  const handlers = useRef(events)
+  handlers.current = events
   const [result, setResult] = useState<Pick<Success, 'analysis' | 'message'> | null>(null)
   const [state, setState] = useState<State>(START)
+  const [database, setDatabase] = useState<DatabaseInfo>({ id: 'tiffin', title: 'Food delivery', labels: {}, notes: [], questions: EXAMPLES })
   const [error, setError] = useState<EngineError | null>(null)
-  const [busy, setBusy] = useState(true)
+  /** A file that couldn't be read. The query and its answer are still fine then. */
+  const [fileError, setFileError] = useState<{ message: string; about: 'open' | 'add' } | null>(null)
+  const [busy, setBusy] = useState<Request['type'] | null>('run')
 
   useEffect(() => {
     const w = new EngineWorker()
@@ -33,24 +44,35 @@ export function useEngine(onLoaded: (table: string) => void) {
     w.onmessage = (event: MessageEvent<Reply>) => {
       const reply = event.data
       if (reply.ok) setState({ tables: reply.tables, indexes: reply.indexes })
+      if (reply.ok && reply.database) setDatabase(reply.database)
       if (reply.id !== latest.current) return
-      setBusy(false)
-      if (!reply.ok) return setError({ message: reply.message, pos: reply.pos })
+      setBusy(null)
+      if (!reply.ok) {
+        if (reply.about === 'query') setError({ message: reply.message, pos: reply.pos })
+        else setFileError({ message: reply.message, about: reply.about })
+        return
+      }
       setError(null)
+      setFileError(null)
+      if (reply.database) {
+        setResult(null) // the answer on the page came from another database
+        return handlers.current.onOpened(reply.database, reply)
+      }
+      if (reply.added) return handlers.current.onAdded(reply.added)
       setResult({ analysis: reply.analysis, message: reply.message })
-      if (reply.loaded) loaded.current(reply.loaded)
     }
     w.onerror = () => {
-      setBusy(false)
+      setBusy(null)
       setError({ message: 'The engine could not start in this browser. Reload the page to try again.', pos: null })
     }
     return () => w.terminate()
   }, [])
 
   const send = useCallback((request: Unsent<Request>) => {
-    setBusy(true)
+    setBusy(request.type)
+    if (request.type !== 'run') setFileError(null)
     worker.current?.postMessage({ ...request, id: ++latest.current } as Request)
   }, [])
 
-  return { result, state, setState, error, busy, send }
+  return { result, state, setState, database, error, fileError, busy, send }
 }

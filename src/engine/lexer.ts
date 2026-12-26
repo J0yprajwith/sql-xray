@@ -26,21 +26,23 @@ export function tokenize(sql: string): Token[] {
       const close = sql.indexOf('*/', i + 2)
       if (close < 0) throw new SqlError('This comment is never closed. Add */ at the end.', start)
       i = close + 2
-    } else if (/[A-Za-z_]/.test(c)) {
-      while (i < sql.length && /[A-Za-z0-9_]/.test(sql[i])) i++
+    } else if (/[\p{L}_]/u.test(c)) {
+      while (i < sql.length && /[\p{L}\p{M}\p{N}_]/u.test(sql[i])) i++
       push('word', sql.slice(start, i), start)
     } else if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(sql[i + 1] ?? ''))) {
       const match = /^(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?/.exec(sql.slice(i))![0]
       i += match.length
-      if (/[A-Za-z_]/.test(sql[i] ?? '')) throw new SqlError(`"${match}${sql[i]}" isn't a valid number.`, start)
+      if (/[\p{L}_]/u.test(sql[i] ?? '')) throw new SqlError(`"${match}${sql[i]}" isn't a valid number.`, start)
       push(/[.eE]/.test(match) ? 'real' : 'int', match, start)
-    } else if (c === "'" || c === '"') {
+    } else if (c === "'" || c === '"' || c === '`' || c === '[') {
+      // Names come in double quotes, or in MySQL's `backticks` and SQL Server's [brackets].
+      const close = c === '[' ? ']' : c
       let text = ''
       i++
       for (;;) {
-        if (i >= sql.length) throw new SqlError(`This ${c === "'" ? 'string' : 'name'} is never closed. Add ${c} at the end.`, start)
-        if (sql[i] === c) {
-          if (sql[i + 1] !== c) break
+        if (i >= sql.length) throw new SqlError(`This ${c === "'" ? 'string' : 'name'} is never closed. Add ${close} at the end.`, start)
+        if (sql[i] === close) {
+          if (sql[i + 1] !== close) break
           i++ // a doubled quote is an escaped quote
         }
         text += sql[i++]

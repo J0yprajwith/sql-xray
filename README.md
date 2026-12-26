@@ -1,6 +1,6 @@
 # SQL X-Ray
 
-Write a SQL query and watch a database optimize it, one step at a time. Use the sample data, make your own tables, or load a CSV file.
+Write a SQL query and watch a database optimize it, one step at a time. Use the sample data, or open your own database.
 
 **Try it: [sql-xray.vercel.app](https://sql-xray.vercel.app)**
 
@@ -14,13 +14,14 @@ After every optimization step the plan is **actually run**, so the numbers you s
 
 ## What you can do
 
-- **Start from a question.** Five short ones come first, from finding one order to joining and grouping, and each says in plain English what the SQL does and what to try next
+- **Start from a question.** There are two sample databases, a food delivery company and a bank. Short questions come first, from finding one order to joining and grouping, and each says in plain English what the SQL does
 - **Look inside any table**, or write your own query
 - **Step through the optimizer** and see what each rule changed, why that was safe, and what it saved
 - **Click any box in the plan** to see what it does in plain words, what databases call it, and how its real row count compares with the optimizer's estimate
 - **Add or drop an index** by tapping a column, and see the plan change
 - **Change the data** with `INSERT`, `UPDATE` and `DELETE`, and see why every extra index makes writing slower
-- **Load your own CSV file** as a table. It's read in the browser and isn't sent anywhere
+- **Open your own database:** a SQLite file, an export from PostgreSQL, MySQL, MariaDB or SQL Server, or a set of CSV files. It's read in the browser and isn't sent anywhere
+- **Get starter questions for it.** The page works out how your tables are linked and writes questions that fit them
 - **Get index advice.** The engine tries every index that could help your query and reports the ones that cut the work
 - **Switch an optimization off** to find out what it was worth
 - **Make mistakes.** Errors say what's wrong and where: `customers has no column called nme. Did you mean name?`
@@ -108,9 +109,28 @@ Time in a browser is noisy, so the engine counts **row operations**. The number 
 
 This is a model of an in-memory engine. A real database also has disk pages, caches and parallel workers to think about, so treat the numbers as a way to compare plans, not as a prediction of query time.
 
+### Opening other databases
+
+The readers are written from scratch too, like the rest:
+
+- **SQLite files** are read byte by byte: pages, B-trees, records, overflow chains, `WITHOUT ROWID` tables and all three text encodings.
+- **SQL exports** go through a reader that understands `pg_dump`, `mysqldump`, `sqlite3 .dump` and SQL Server scripts. It reads the statements that make and fill tables, and steps over functions, triggers and settings.
+- **Names** such as `Order Details` become `order_details`, so they work without quotes. The old way of writing them still works in `"quotes"`, `` `backticks` `` and `[brackets]`.
+- **Links between tables** come from the foreign keys in the file. If there are none, a column like `customer_id` is matched to `customers.id`, but only when at least 90% of the values it checks are really there.
+
+A page can't connect to a running database server, so it needs a file. It keeps up to 50,000 rows of each table and says so when it leaves some out.
+
+| Database | How to make the file |
+|---|---|
+| SQLite | Open the `.db` or `.sqlite` file itself |
+| PostgreSQL | `pg_dump -f mydb.sql mydb` |
+| MySQL, MariaDB | `mysqldump --result-file=mydb.sql mydb` |
+| SQL Server | In Management Studio: Tasks, Generate Scripts, then *Schema and data* |
+| Excel and others | Save each sheet as CSV and open them together |
+
 ## Results
 
-Every example in the page, measured with the default indexes (`npm run explain` prints the plans of any query):
+Every example for the food delivery data, measured with the default indexes (`npm run explain` prints the plans of any query):
 
 | Query | As written | Optimized | Less work |
 |---|---:|---:|---:|
@@ -158,6 +178,8 @@ npm test
 
 Changes to data get the same treatment. 1,200 random inserts, updates and deletes run in both engines, and after each one the tables have to be identical and every index has to match its table.
 
+The file readers are checked against the real thing. SQLite makes more than 60 files full of random values, and every row has to read back the same. The PostgreSQL and MariaDB exports in `tests/files` came from real servers and hold names and values picked to cause trouble. The SQL Server script is a short one written by hand, so that format is tested the least. 400 damaged files have to be turned away, without a crash or an endless loop. Every question the page writes for a database also runs in SQLite, and the answers have to match.
+
 To do a longer run yourself:
 
 ```bash
@@ -192,9 +214,9 @@ SQL is a very large language, and this is not all of it. There are no constraint
 
 ```
 src/engine/   the database: lexer, parser, binder, btree, catalog, estimate, optimizer, flatten, executor, window, dates
-src/data/     the sample data (a made-up food delivery company), example queries and the CSV reader
+src/data/     the sample data (a made-up food delivery company and bank), example queries, and the readers for SQLite files, SQL exports and CSV
 src/ui/       the page, in React. The engine runs in a web worker, so slow plans don't freeze it
-tests/        SQLite comparison for queries and changes, B+ tree checks, optimizer, CSV and error message tests
+tests/        SQLite comparison for queries and changes, B+ tree checks, optimizer, file reader and error message tests
 scripts/      the terminal version of the page, and the bug planter
 ```
 

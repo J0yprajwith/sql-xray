@@ -1,4 +1,5 @@
 import { SqlError } from './ast.ts'
+import { plainName } from './names.ts'
 import type { Body, ColType, Compound, Expr, Frame, JoinClause, OrderItem, Query, Select, Statement, Subquery, TableRef, Values } from './ast.ts'
 import type { Catalog, Table } from './catalog.ts'
 import { FUNCTIONS, children, columnsOf, joinAnd, mapChildren, show, some, splitAnd } from './expr.ts'
@@ -139,10 +140,11 @@ class Binder {
   }
 
   write(s: Extract<Statement, { kind: 'insert' | 'update' | 'delete' }>): Plan {
-    const table = this.catalog.tables.get(s.table)
+    const table = this.catalog.find(s.table)
     if (!table) throw new SqlError(`There's no table called ${s.table}.${suggest(s.table, [...this.catalog.tables.keys()])}`, s.pos)
     const position = (name: string, pos: number) => {
-      const at = table.columns.findIndex((c) => c.name === name)
+      const exact = table.columns.findIndex((c) => c.name === name)
+      const at = exact >= 0 ? exact : table.columns.findIndex((c) => c.name === plainName(name))
       if (at < 0) throw new SqlError(`${table.name} has no column called ${name}.${suggest(name, table.columns.map((c) => c.name))}`, pos)
       return at
     }
@@ -430,7 +432,7 @@ class Scope {
     if (this.sources.some((t) => t.alias === ref.alias)) {
       throw new SqlError(`Two tables are both called ${ref.alias}. Give one a different alias.`, ref.pos)
     }
-    const unique = this.binder.uniqueAlias(ref.alias)
+    const unique = this.binder.uniqueAlias(plainName(ref.alias))
     const common = ref.table === null ? undefined : this.commons.get(ref.table)
     if (common?.working) {
       const { key, output } = common.working
@@ -460,11 +462,11 @@ class Scope {
       return node({ op: 'project', input: plan, items, as: unique })
     }
 
-    const table = this.binder.catalog.tables.get(ref.table!)
+    const table = this.binder.catalog.find(ref.table!)
     if (!table) {
       throw new SqlError(`There's no table called ${ref.table}.${suggest(ref.table!, [...this.binder.catalog.tables.keys(), ...this.commons.keys()])}`, ref.pos)
     }
-    this.sources.push({ alias: ref.alias, unique, of: table.name, columns: table.columns })
+    this.sources.push({ alias: ref.alias === ref.table ? table.name : ref.alias, unique, of: table.name, columns: table.columns })
     return node({ op: 'scan', table: table.name, alias: unique, cols: table.columns.map((c) => `${unique}.${c.name}`), filter: null })
   }
 
@@ -485,7 +487,14 @@ class Scope {
   }
 
   /** Find a column here, or say it isn't here with null. Mistakes that can't be fixed further out throw. */
-  local(e: Extract<Expr, { kind: 'col' }>): Expr | null {
+  local(col: Extract<Expr, { kind: 'col' }>): Expr | null {
+    // A name in quotes may be written the way it was before the table was loaded.
+    const known = (name: string) => this.sources.some((t) => t.columns.some((c) => c.name === name))
+    const e = {
+      ...col,
+      name: !known(col.name) && known(plainName(col.name)) ? plainName(col.name) : col.name,
+      table: col.table && !this.sources.some((t) => t.alias === col.table) ? plainName(col.table) : col.table,
+    }
     const make = (s: Source, type: ColType): Expr => ({ ...e, table: s.unique, id: `${s.unique}.${e.name}`, type })
     if (e.table) {
       const owner = this.sources.find((t) => t.alias === e.table)

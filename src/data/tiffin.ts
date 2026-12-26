@@ -17,8 +17,8 @@ export function random(seed: number) {
   }
 }
 
-const FIRST = 'Aarav Aditi Akash Ananya Arjun Bhavna Deepak Divya Farhan Gauri Harsh Ishita Kabir Kavya Kiran Lakshmi Manish Meera Nikhil Nisha Pooja Pranav Rahul Riya Rohan Sana Sandeep Shreya Sneha Tanvi Varun Vikram Yash Zoya'.split(' ')
-const LAST = 'Agarwal Bose Chopra Das Fernandes Ghosh Gupta Iyer Joshi Kapoor Khan Kulkarni Menon Mishra Nair Patel Pillai Rao Reddy Sharma Shetty Singh Varma Yadav'.split(' ')
+export const FIRST = 'Aarav Aditi Akash Ananya Arjun Bhavna Deepak Divya Farhan Gauri Harsh Ishita Kabir Kavya Kiran Lakshmi Manish Meera Nikhil Nisha Pooja Pranav Rahul Riya Rohan Sana Sandeep Shreya Sneha Tanvi Varun Vikram Yash Zoya'.split(' ')
+export const LAST = 'Agarwal Bose Chopra Das Fernandes Ghosh Gupta Iyer Joshi Kapoor Khan Kulkarni Menon Mishra Nair Patel Pillai Rao Reddy Sharma Shetty Singh Varma Yadav'.split(' ')
 const CITIES: [string, number][] = [['Bengaluru', 26], ['Hyderabad', 22], ['Mumbai', 18], ['Delhi', 14], ['Chennai', 9], ['Pune', 6], ['Kolkata', 4], ['Jamshedpur', 1]]
 const MENU: Record<string, [string, number][]> = {
   'South Indian': [['Masala dosa', 90], ['Idli sambar', 60], ['Filter coffee', 40], ['Curd rice', 80], ['Medu vada', 55]],
