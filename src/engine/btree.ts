@@ -1,0 +1,133 @@
+import type { Value } from './ast.ts'
+
+type Key = Exclude<Value, null>
+
+interface Leaf {
+  leaf: true
+  keys: Key[]
+  rows: number[]
+  next: Leaf | null
+}
+interface Inner {
+  leaf: false
+  /** keys[i] is the smallest key reachable through children[i + 1]. */
+  keys: Key[]
+  children: Node[]
+}
+type Node = Leaf | Inner
+
+export interface Range {
+  lo?: Key
+  hi?: Key
+  loOpen?: boolean
+  hiOpen?: boolean
+}
+
+/**
+ * A B+ tree from column value to row number.
+ *
+ * All entries live in the leaves, which are chained together, so a range scan is one walk down
+ * the tree and then a stroll along the leaves. Duplicate keys are allowed. NULLs are never stored,
+ * because no comparison can match them.
+ */
+export class BPlusTree {
+  root: Node = { leaf: true, keys: [], rows: [], next: null }
+  size = 0
+  height = 1
+  order: number
+
+  /** `order` is the most keys a node can hold before it splits. */
+  constructor(order = 32) {
+    if (order < 3) throw new Error('A B+ tree needs an order of at least 3')
+    this.order = order
+  }
+
+  insert(key: Key, row: number) {
+    const split = this.insertInto(this.root, key, row)
+    if (split) {
+      this.root = { leaf: false, keys: [split.key], children: [this.root, split.right] }
+      this.height++
+    }
+    this.size++
+  }
+
+  private insertInto(node: Node, key: Key, row: number): { key: Key; right: Node } | null {
+    if (node.leaf) {
+      const at = upperBound(node.keys, key)
+      node.keys.splice(at, 0, key)
+      node.rows.splice(at, 0, row)
+      if (node.keys.length <= this.order) return null
+      const mid = node.keys.length >> 1
+      const right: Leaf = { leaf: true, keys: node.keys.splice(mid), rows: node.rows.splice(mid), next: node.next }
+      node.next = right
+      return { key: right.keys[0], right }
+    }
+
+    const at = upperBound(node.keys, key)
+    const split = this.insertInto(node.children[at], key, row)
+    if (!split) return null
+    node.keys.splice(at, 0, split.key)
+    node.children.splice(at + 1, 0, split.right)
+    if (node.keys.length <= this.order) return null
+    const mid = node.keys.length >> 1
+    const right: Inner = { leaf: false, keys: node.keys.splice(mid + 1), children: node.children.splice(mid + 1) }
+    return { key: node.keys.pop()!, right }
+  }
+
+  /**
+   * Visit matching rows in key order. `visit` returns false to stop early.
+   * Returns how many tree nodes were read on the way down.
+   */
+  scan(range: Range, visit: (row: number, key: Key) => boolean): number {
+    let node = this.root
+    let depth = 1
+    while (!node.leaf) {
+      // Duplicates of a separator can sit in the child to its left, so go left on a tie.
+      node = node.children[range.lo === undefined ? 0 : lowerBound(node.keys, range.lo)]
+      depth++
+    }
+    let leaf: Leaf | null = node
+    let i = range.lo === undefined ? 0 : range.loOpen ? upperBound(leaf.keys, range.lo) : lowerBound(leaf.keys, range.lo)
+    while (leaf) {
+      for (; i < leaf.keys.length; i++) {
+        const key = leaf.keys[i]
+        if (range.loOpen && key === range.lo) continue // duplicates that spill into the next leaf
+        if (range.hi !== undefined && (range.hiOpen ? key >= range.hi : key > range.hi)) return depth
+        if (!visit(leaf.rows[i], key)) return depth
+      }
+      leaf = leaf.next
+      i = 0
+    }
+    return depth
+  }
+
+  find(key: Key): number[] {
+    const rows: number[] = []
+    this.scan({ lo: key, hi: key }, (row) => (rows.push(row), true))
+    return rows
+  }
+}
+
+/** First position whose key is >= `key`. */
+function lowerBound(keys: Key[], key: Key) {
+  let lo = 0
+  let hi = keys.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (keys[mid] < key) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+/** First position whose key is > `key`. */
+function upperBound(keys: Key[], key: Key) {
+  let lo = 0
+  let hi = keys.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (keys[mid] <= key) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
