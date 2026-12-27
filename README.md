@@ -10,7 +10,7 @@ Under the page is a small database engine, written from scratch in TypeScript: a
 
 After every optimization step the plan is **actually run**, so the numbers you see are measured. The four-table example below starts at 14,200,306 row operations and ends at 4,074. Add the index the page suggests and it drops to 620.
 
-![A four-table query as written: 14.2 million row operations, with the most expensive join circled in red](docs/as-written.png)
+![A four-table query as written: 14.2 million row operations, with the most expensive join flagged](docs/as-written.png)
 
 ## What you can do
 

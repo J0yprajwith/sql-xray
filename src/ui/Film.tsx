@@ -46,9 +46,10 @@ export function Film({ step, before, place, children }: Props) {
 
   return (
     <section className="film" id="plan" role="tabpanel" aria-label={`Query plan, ${step.title}`}>
+      <div className="steps">{children}</div>
       <div className="reading">
-        <h2>{step.title} <small>{place}</small></h2>
-        <p>{step.why}</p>
+        <small className="label">{place}</small>
+        <div className="claim"><h2>{step.title}.</h2> <p>{step.why}</p></div>
         {step.notes.length > 0 && (
           <ul>
             {step.notes.map((note) => <li key={note}><Prose text={note} /></li>)}
@@ -60,7 +61,6 @@ export function Film({ step, before, place, children }: Props) {
             {step.id === 'prune' && <Change name="Values passed along" from={before.moved} to={step.moved} />}
           </dl>
         )}
-        {children}
       </div>
 
       <div className="plate" ref={plate}>
@@ -82,17 +82,14 @@ export function Film({ step, before, place, children }: Props) {
             </button>
           ))}
           {nodes.map((n) => n.parent && (
-            <span key={n.key} className="flow" style={{ transform: n.rib ? `translate(${x(n) + 2}px, ${y(n) - 19}px)` : `translate(${x(n) + width / 2 + 12}px, ${y(n) - 25}px)` }}>
+            <span key={n.key} className="flow" style={{ transform: n.rib ? `translate(${x(n) + 2}px, ${y(n) - 19}px)` : `translate(${x(n) + width / 2 + 15}px, ${y(n) - 25}px)` }}>
               {rows(rowsOf(n))}
             </span>
           ))}
           {marked && (
-            <div className={marked.rib ? 'pencil side' : 'pencil'} style={{ width, transform: `translate(${x(marked)}px, ${y(marked)}px)` }}>
-              <svg viewBox="0 0 220 80" preserveAspectRatio="none" aria-hidden="true">
-                <path pathLength="1" d="M30 12C80 2 160 1 196 14c22 9 23 38 4 50C168 79 58 80 20 68-4 58-2 24 26 13 58 3 118 2 150 6" />
-              </svg>
-              <span>{Math.round(share(marked) * 100)}%{width > 175 && ' of work'}</span>
-            </div>
+            <span className="flag" style={{ transform: `translate(${x(marked)}px, ${y(marked) - 23}px)` }}>
+              {Math.round(share(marked) * 100)}%{width > 215 && ' of work'}
+            </span>
           )}
         </div>
       </div>

@@ -22,10 +22,8 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@fontsource/barlow": "^6.0.0",
-    "@fontsource/barlow-semi-condensed": "^6.0.0",
-    "@fontsource/covered-by-your-grace": "^6.0.0",
-    "@fontsource/red-hat-mono": "^6.0.0",
+    "@fontsource/geist-mono": "^6.0.0",
+    "@fontsource/inter": "^6.0.0",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",

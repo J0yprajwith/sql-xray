@@ -169,7 +169,6 @@ export function App() {
     <>
       <header>
         <h1><Mark />SQL X-Ray</h1>
-        <p>Ask a question in SQL. See the answer, and how the database found it.</p>
         <nav aria-label="Site">
           <a href="https://github.com/J0yprajwith/sql-xray" target="_blank" rel="noopener"><span>Code on&nbsp;</span>GitHub</a>
           <ThemeSwitch />
@@ -177,37 +176,25 @@ export function App() {
       </header>
       <main aria-busy={!!busy} inert={busy === 'open' || busy === 'add'}>
         <p className="unseen" role="status">{spoken}</p>
-        <div className="band split first">
-          <section className="ask" aria-label="Your question" ref={top}>
-            <div className="source">
-              <label className="examples">
-                <span>Database</span>
-                <select id="database" value={database.id} onChange={(e) => {
-                  keepDraft()
-                  draft.current = ''
-                  send({ type: 'switch', to: e.target.value as DatabaseId })
-                }}>
-                  <option value="tiffin">Food delivery (sample)</option>
-                  <option value="bank">Banking (sample)</option>
-                  {opened && <option value="own">{opened}</option>}
-                </select>
-              </label>
-              <FilePicker id="open" accept=".db,.db3,.sqlite,.sqlite3,.s3db,.sql,.dump,.csv,.tsv,.txt,.xlsx,.xlsm,.json,.jsonl,.ndjson,.zip,.gz" onPick={openFiles}>
-                {busy === 'open' ? 'Opening…' : 'Open your own'}
-              </FilePicker>
-            </div>
-            {fileError?.about === 'open' && <p className="error" role="alert"><Prose text={fileError.message} /></p>}
-            {database.id === 'own' && (
-              <div className="loaded">
-                <p>
-                  {count(tables.length)} table{tables.length === 1 ? '' : 's'}, {rows(total)}. The file stays in this browser tab.
-                  {questions.length > 0 && ' The questions below were written from its tables automatically, so check that they make sense for your data.'}
-                </p>
-                {notes}
-              </div>
-            )}
-            {database.id !== 'own' && notes && <div className="loaded">{notes}</div>}
+        <div className="band first">
+          <p className="claim hero"><b>Ask a question in SQL.</b> See the answer, and how the database found it.</p>
+          <section className="source" aria-label="Database and question" ref={top}>
             <label className="examples">
+              <span>Database</span>
+              <select id="database" value={database.id} onChange={(e) => {
+                keepDraft()
+                draft.current = ''
+                send({ type: 'switch', to: e.target.value as DatabaseId })
+              }}>
+                <option value="tiffin">Food delivery (sample)</option>
+                <option value="bank">Banking (sample)</option>
+                {opened && <option value="own">{opened}</option>}
+              </select>
+            </label>
+            <FilePicker id="open" accept=".db,.db3,.sqlite,.sqlite3,.s3db,.sql,.dump,.csv,.tsv,.txt,.xlsx,.xlsm,.json,.jsonl,.ndjson,.zip,.gz" onPick={openFiles}>
+              {busy === 'open' ? 'Opening…' : 'Open your own'}
+            </FilePicker>
+            <label className="examples question">
               <span>Pick a question</span>
               <select id="example" value={example} onChange={(e) => pick(Number(e.target.value))}>
                 {[...new Set(questions.map((e) => e.group))].map((group) => (
@@ -223,6 +210,20 @@ export function App() {
                 )}
               </select>
             </label>
+          </section>
+          {fileError?.about === 'open' && <p className="error" role="alert"><Prose text={fileError.message} /></p>}
+          {database.id === 'own' && (
+            <div className="loaded">
+              <p>
+                {count(tables.length)} table{tables.length === 1 ? '' : 's'}, {rows(total)}. The file stays in this browser tab.
+                {questions.length > 0 && ' The questions were written from its tables automatically, so check that they make sense for your data.'}
+              </p>
+              {notes}
+            </div>
+          )}
+          {database.id !== 'own' && notes && <div className="loaded">{notes}</div>}
+          <div className="split desk">
+            <section className="ask" aria-label="Your query">
             <p className="about">
               {chosen ? <>{sql !== chosen.sql && <b>You've changed this one. It started as: </b>}{chosen.about}</> : 'Start with SELECT and the columns you want, then FROM and a table. The tables and their columns are listed below.'}
             </p>
@@ -263,6 +264,7 @@ export function App() {
               </>
             )}
           </section>
+          </div>
         </div>
 
         {!analysis && !result && !error && <div className="film waiting" />}
@@ -280,12 +282,15 @@ export function App() {
               </div>
               {steps.length > 1 && <Stages steps={steps} at={at} onPick={(i) => setStage(steps[i].id)} />}
             </div>
-            <Film key={ran.n} step={steps[at]} before={steps[at - 1]} place={steps.length > 1 ? `step ${at + 1} of ${steps.length}` : ''}>
+            <Film key={ran.n} step={steps[at]} before={steps[at - 1]} place={steps.length > 1 ? `Step ${at + 1} of ${steps.length}` : 'The plan'}>
               {steps.length > 1 && (
                 <nav aria-label="Step through">
+                  <ol>
+                    {steps.map((s, i) => <li key={s.id}><button aria-current={i === at ? 'step' : undefined} onClick={() => setStage(s.id)}>{s.title}</button></li>)}
+                  </ol>
                   <button disabled={at === 0} onClick={() => setStage(steps[at - 1].id)}>Back</button>
                   <button disabled={at === steps.length - 1} onClick={() => setStage(steps[at + 1].id)}>
-                    {at === steps.length - 1 ? 'Fully optimized' : `Next: ${steps[at + 1].title.toLowerCase()}`}
+                    {at === steps.length - 1 ? 'Fully optimized' : <>Next<span>: {steps[at + 1].title.toLowerCase()}</span></>}
                   </button>
                 </nav>
               )}
@@ -305,8 +310,8 @@ export function App() {
                   show(top.current)
                 }}
               >
-                <span>Next question</span>
-                <strong>{next.title}</strong>
+                <span className="claim"><span>Next question.</span> <b>{next.title}</b></span>
+                <span className="go">Open it</span>
               </button>
             )}
           </>
@@ -314,12 +319,11 @@ export function App() {
 
         <section className="band split shelf">
           <div className="lead">
-            <h2>Tables</h2>
+            <div className="claim"><h2>Tables.</h2> <p>Tap a column to add or remove its index.</p></div>
             <p>
-              Tap a column to add or remove its index. An index is a sorted copy of that column, so the database can jump to a value
-              instead of reading every row.
+              An index is a sorted copy of one column, so the database can jump to a value instead of reading every row.
+              Columns that have one are marked <Tick />
             </p>
-            <p><Tick /> has an index</p>
             {effect('index')}
             <div className="actions">
               <FilePicker id="add" accept=".csv,.tsv,.txt,.xlsx,.xlsm,.json,.jsonl,.ndjson,.zip,.gz,text/csv" onPick={(files) => files.length && send({ type: 'add', files })}>
@@ -372,8 +376,7 @@ export function App() {
         </section>
         <section className="band split rules">
           <div className="lead">
-            <h2>Switch off an optimization</h2>
-            <p>These are the tricks the optimizer knows. Tap one to switch it off, and see what it was worth.</p>
+            <div className="claim"><h2>Switch off an optimization.</h2> <p>These are the tricks the optimizer knows. Tap one to see what it was worth.</p></div>
             {effect('rule')}
           </div>
           <div className="chips">
@@ -385,7 +388,8 @@ export function App() {
         </section>
       </main>
       <footer>
-        <p>The parser, B+ tree, optimizer and executor are written from scratch and run in this page. Nothing is sent anywhere.</p>
+        <p className="local">Everything runs in this page. Nothing is sent anywhere.</p>
+        <p>The parser, B+ tree, optimizer and executor are written from scratch.</p>
         <p>The food delivery company and the bank in the samples are made up.</p>
       </footer>
       {dragging && <div className="drop"><p>Drop it to open it</p></div>}
@@ -539,10 +543,9 @@ function Verdict({ analysis, tweak }: { analysis: Analysis; tweak: Tweak | null 
   }
   return (
     <>
-      <h2>{headline()}</h2>
-      <p>
-        {cost()}
-      </p>
+      <div className="claim">
+        <h2>{headline()}.</h2> <p>{cost()}</p>
+      </div>
       {tweak && <div className="tweak" role="status"><Effect tweak={tweak} analysis={analysis} /></div>}
       <p className="meaning">A row operation is one small piece of work, such as reading a row or comparing two of them.</p>
     </>
@@ -612,8 +615,10 @@ function Advice({ analysis, onAdd }: { analysis: Analysis; onAdd: (key: IndexKey
   return (
     <section className="band split advice">
       <div className="lead">
-        <h2>Make it faster still</h2>
-        {advice.length > 0 && <p>The engine tried an index on every column that could help this query. {advice.length > 1 ? 'These work best.' : 'This one works.'}</p>}
+        <div className="claim">
+          <h2>Make it faster still.</h2>{' '}
+          {advice.length > 0 && <p>The engine tried an index on every column that could help. {advice.length > 1 ? 'These work best.' : 'This one works.'}</p>}
+        </div>
       </div>
       <div className="rows">
         {advice.slice(0, 3).map((a) => (
