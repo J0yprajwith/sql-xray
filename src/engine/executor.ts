@@ -17,6 +17,8 @@ export interface NodeStats {
 
 export interface Execution {
   rows: Row[]
+  /** How many rows the answer has, even if not all of them were kept. */
+  total: number
   /** Total work over all operators. */
   work: number
   /** Values handed between operators: rows × columns, summed over the plan. */
@@ -44,10 +46,12 @@ type Compile = (e: Expr, slots: Map<string, number>) => Compiled
 /**
  * Push-based execution: each operator calls the next one with every row it produces, and a `false`
  * coming back stops everything upstream. That gives LIMIT an early exit without any extra code.
+ * `keep` is how many rows of the answer to hold on to. All of them are still counted. `until` is a time on the clock to stop at.
  */
-export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execution {
+export function execute(plan: Plan, catalog: Catalog, budget = Infinity, keep = Infinity, until = Infinity): Execution {
   const stats = new Map<number, NodeStats>()
   const totals = { work: 0 }
+  let calls = 0
   const rows: Row[] = []
   const params: Params = new Map()
   /** The newest rows of each recursive query that is running. */
@@ -62,7 +66,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     return (n: number) => {
       own.work += n
       totals.work += n
-      if (totals.work > budget) throw new BudgetError(totals.work, stats)
+      if (totals.work > budget || (++calls % 4096 === 0 && performance.now() > until)) throw new BudgetError(totals.work, stats)
     }
   }
 
@@ -214,7 +218,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
         const args = p.aggs.map((a) => (a.arg ? code(a.arg, slots) : null))
         const sorts = p.aggs.map((a) => (a.order?.length ? sorter(a.order, slots, code) : null))
         const groups = new Map<Value, { key: Value[]; states: AggState[] }>()
-        const start = () => p.aggs.map((a, i) => new AggState(a.fn, { distinct: a.distinct, separator: a.separator, order: sorts[i]?.compareKeys }))
+        const start = () => p.aggs.map((a, i) => new AggState(a.fn, { distinct: a.distinct, separator: a.separator, fraction: a.fraction, order: sorts[i]?.compareKeys }))
         run(p.input, (row) => {
           work(1)
           const key = keys.map((f) => f(row))
@@ -550,7 +554,11 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     })
   }
 
-  run(plan, (row) => (rows.push(row), true))
+  let total = 0
+  run(plan, (row) => {
+    if (total++ < keep) rows.push(row)
+    return true
+  })
 
   let moved = 0
   const count = (p: Plan) => {
@@ -558,7 +566,7 @@ export function execute(plan: Plan, catalog: Catalog, budget = Infinity): Execut
     inputs(p).forEach(count)
   }
   count(plan)
-  return { rows, work: totals.work, moved, stats, change }
+  return { rows, total, work: totals.work, moved, stats, change }
 }
 
 function tableOf(catalog: Catalog, name: string): Table {

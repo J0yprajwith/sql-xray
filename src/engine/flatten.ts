@@ -1,6 +1,7 @@
 import type { Expr } from './ast.ts'
 import type { Catalog } from './catalog.ts'
-import { FUNCTIONS, columnsOf, hasOuter, joinAnd, mapChildren, show, splitAnd, substitute } from './expr.ts'
+import { FUNCTIONS } from './functions.ts'
+import { columnsOf, hasOuter, joinAnd, mapChildren, show, splitAnd, substitute } from './expr.ts'
 import { aliasesOf, exprsOf, mapExprs, mapInputs, node, schema, walk } from './plan.ts'
 import type { Aggregate, Apply, Plan } from './plan.ts'
 

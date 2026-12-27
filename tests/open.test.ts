@@ -89,7 +89,7 @@ test('a SQLite file keeps its keys, links, defaults and unusual tables', () => {
     { table: 'visits', column: 'code', toTable: 'city', toColumn: 'code' },
     { table: 'people', column: 'city', toTable: 'city', toColumn: 'code' },
   ])
-  assert.match(db.notes.join('\n'), /Order Details is order_details[^]*1 view was left out[^]*1 table was left out[^]*3 indexes cover more than one column/)
+  assert.match(db.notes.join('\n'), /Order Details is order_details[^]*1 table was left out[^]*3 indexes cover more than one column/)
 
   // Names from before the file was opened still work, however they're quoted.
   const catalog = toCatalog(db)
@@ -223,8 +223,11 @@ test('files are recognised by what is in them, and the ones that cannot be read 
 
   const refuses = async (name: string, body: string | Uint8Array, why: RegExp) => assert.rejects(openFiles([uploaded(name, body)]), (e: Error) => e instanceof OpenError && why.test(e.message))
   await refuses('a.dump', 'PGDMP\x01\x0e', /pg_dump --format=plain/)
-  await refuses('a.xlsx', 'PK\x03\x04', /Excel workbook/)
-  await refuses('a.zip', 'PK\x03\x04', /Unzip it first/)
+  await refuses('a.xlsx', 'PK\x03\x04', /damaged/)
+  await refuses('a.xls', new Uint8Array([0xd0, 0xcf, 0x11, 0xe0]), /before 2007/)
+  await refuses('a.json', '{"a":', /valid JSON/)
+  await refuses('a.json', '[1, 2]', /no list of objects/)
+  await refuses('a.sql', 'CREATE VIEW v AS SELECT 1;', /views but no tables/)
   await refuses('a.bak', 'TAPE', /Generate Scripts/)
   await refuses('a.sql', 'SELECT 1;', /no tables in this file/)
   await refuses('a.sql', "CREATE TABLE t (a text); INSERT INTO t VALUES ('cut", /cut short/)

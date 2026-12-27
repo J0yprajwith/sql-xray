@@ -1,11 +1,8 @@
-import type { Row, StoredType, Value } from './ast.ts'
+import type { Check, Key, NewColumn, Row, Value, View } from './ast.ts'
 import { BPlusTree } from './btree.ts'
 import { plainName } from './names.ts'
 
-export interface Column {
-  name: string
-  type: StoredType
-}
+export type Column = NewColumn
 
 /** What the optimizer knows about a column without looking at the rows again. */
 export interface ColumnStats {
@@ -32,6 +29,13 @@ export interface Table {
   /** Rows that are really there. */
   count: number
   stats: Map<string, ColumnStats>
+  /** What every change is held to. */
+  rules: Rules
+}
+
+export interface Rules {
+  keys: Key[]
+  checks: Check[]
 }
 
 /** Rows a statement wants to add, replace or remove. Nothing changes until it's committed. */
@@ -47,14 +51,19 @@ export interface Change {
 export class Catalog {
   tables = new Map<string, Table>()
   indexes: Index[] = []
+  views = new Map<string, View>()
 
   /** Finds a table by its name, or by the way that name was written before it was loaded: `Order Details`. */
   find(name: string) {
     return this.tables.get(name) ?? this.tables.get(plainName(name))
   }
 
-  addTable(name: string, columns: Column[], rows: Row[]) {
-    const table: Table = { name, columns, rows: [...rows], count: rows.length, stats: new Map() }
+  view(name: string) {
+    return this.views.get(name) ?? this.views.get(plainName(name))
+  }
+
+  addTable(name: string, columns: Column[], rows: Row[], rules: Partial<Rules> = {}) {
+    const table: Table = { name, columns, rows: [...rows], count: rows.length, stats: new Map(), rules: { keys: [], checks: [], ...rules } }
     analyzeTable(table)
     this.tables.set(name, table)
   }
@@ -62,6 +71,21 @@ export class Catalog {
   dropTable(name: string) {
     this.tables.delete(name)
     this.indexes = this.indexes.filter((i) => i.table !== name)
+  }
+
+  /** Swap a table for one with other columns. `from` says where each new column's values come from: an old column, or one fixed value. */
+  reshape(table: Table, name: string, columns: Column[], from: (string | { value: Value })[], rules: Rules) {
+    const at = from.map((f) => (typeof f === 'string' ? table.columns.findIndex((c) => c.name === f) : f))
+    const next: Table = { ...table, name, columns, rules, rows: table.rows.map((row) => row && at.map((a) => (typeof a === 'number' ? row[a] : a.value))) }
+    analyzeTable(next)
+    // Put it back in the same place in the list.
+    this.tables = new Map([...this.tables].map(([key, t]) => (t === table ? [name, next] : [key, t])))
+    this.indexes = this.indexes.flatMap((i) => {
+      const now = i.table === table.name ? from.indexOf(i.column) : -1
+      if (i.table !== table.name) return [i]
+      return now < 0 ? [] : [{ ...i, table: name, column: columns[now].name, name: `idx_${name}_${columns[now].name}` }]
+    })
+    return next
   }
 
   dropIndex(name: string) {
@@ -122,6 +146,7 @@ export class Catalog {
   withIndexes(wanted: { table: string; column: string }[]) {
     const copy = new Catalog()
     copy.tables = this.tables
+    copy.views = this.views
     copy.indexes = this.indexes.filter((i) => wanted.some((w) => w.table === i.table && w.column === i.column))
     for (const w of wanted) copy.createIndex(w.table, w.column)
     return copy

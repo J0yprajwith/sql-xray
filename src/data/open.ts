@@ -1,8 +1,11 @@
 import { CsvError, readCsv } from './csv.ts'
 import { Collector, OpenError } from './database.ts'
 import type { Database } from './database.ts'
+import { readJson } from './json.ts'
 import { readScript } from './script.ts'
 import { isSqlite, readSqlite } from './sqlite.ts'
+import { readXlsx } from './xlsx.ts'
+import { unzip } from './zip.ts'
 
 export interface Upload {
   name: string
@@ -25,7 +28,8 @@ function decode(bytes: Uint8Array): string {
 /** Files that hold a database but can't be read here, with what to do instead. */
 function refuse(bytes: Uint8Array, name: string) {
   if (starts(bytes, 'PGDMP')) throw new OpenError(`${name} is a Postgres backup in its own compressed format. Make a plain one with \`pg_dump --format=plain --file=mydb.sql mydb\`.`)
-  if (starts(bytes, 'PK')) throw new OpenError(/\.xls[xm]$/i.test(name) ? `${name} is an Excel workbook. Save each sheet as CSV, then open the CSV files together.` : `${name} is a zip file. Unzip it first, then open what's inside.`)
+  if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) throw new OpenError(`${name} is in the format Excel used before 2007, or has a password. Save it as an .xlsx workbook without a password, then open that.`)
+  if (starts(bytes, 'PAR1')) throw new OpenError(`${name} is a Parquet file. Save it as CSV, then open that. In pandas: \`pd.read_parquet("file").to_csv("file.csv", index=False)\`.`)
   if (starts(bytes, 'TAPE') || /\.(bak|mdf)$/i.test(name)) throw new OpenError(`${name} is a SQL Server backup, which only SQL Server can read. In Management Studio, use Tasks, Generate Scripts, and choose "Schema and data".`)
   if (starts(bytes, 'Standard Jet DB', 4) || starts(bytes, 'Standard ACE DB', 4)) throw new OpenError(`${name} is an Access database. Export its tables as CSV, then open the CSV files together.`)
   if (/\.(frm|ibd|myd|myi)$/i.test(name)) throw new OpenError(`${name} is one of MySQL's own files. Export the database with \`mysqldump --result-file=mydb.sql mydb\`.`)
@@ -39,6 +43,16 @@ async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
 /** Opens one database file, or any number of CSV files as the tables of one database. */
 export async function openFiles(uploads: Upload[]): Promise<Database> {
   if (!uploads.length) throw new OpenError('No file was chosen.')
+  if (uploads.length === 1 && starts(uploads[0].bytes, 'PK')) {
+    const [{ name, bytes }] = uploads
+    const entries = unzip(bytes, name)
+    if (entries.some((e) => e.name === 'xl/workbook.xml')) return (await readXlsx(entries, new Collector(), withoutExtension(name))).finish(base(name))
+    // An ordinary zip: open what's inside, apart from what a Mac or a folder adds.
+    const inside = entries.filter((e) => /\.(csv|tsv|tab|txt|sql|dump|db3?|sqlite3?|s3db|xlsx|json|ndjson|jsonl)(\.gz)?$/i.test(e.name) && !/(^|\/)(__MACOSX|\.)/.test(e.name) && !/readme|licen[sc]e/i.test(e.name))
+    if (!inside.length) throw new OpenError(`There's nothing in ${name} that this page can read. It opens SQLite files, SQL exports, Excel workbooks, CSV and JSON.`)
+    const found = await openFiles(await Promise.all(inside.map(async (e) => ({ name: base(e.name), bytes: await e.read() }))))
+    return { ...found, title: base(name) }
+  }
   const csv = new Collector()
   const csvTables: { name: string; table: ReturnType<typeof readCsv> }[] = []
   const databases: Database[] = []
@@ -56,8 +70,9 @@ export async function openFiles(uploads: Upload[]): Promise<Database> {
     else {
       refuse(bytes, name)
       const text = decode(bytes)
-      if (text.slice(0, 5000).includes('\0')) throw new OpenError(`${name} isn't a kind of file this page can read. It opens SQLite files, SQL exports and CSV files.`)
-      if (/\.(csv|tsv|tab|txt)(\.gz)?$/i.test(name) && !/^\s*(CREATE|INSERT|COPY)\s/im.test(text.slice(0, 5000))) {
+      if (text.slice(0, 5000).includes('\0')) throw new OpenError(`${name} isn't a kind of file this page can read. It opens SQLite files, SQL exports, Excel workbooks, CSV and JSON.`)
+      if (/\.(json|ndjson|jsonl|geojson)(\.gz)?$/i.test(name)) databases.push(readJson(text, new Collector(), withoutExtension(name)).finish(base(name)))
+      else if (/\.(csv|tsv|tab|txt)(\.gz)?$/i.test(name) && !/^\s*(CREATE|INSERT|COPY)\s/im.test(text.slice(0, 5000))) {
         try {
           csvTables.push({ name: withoutExtension(name), table: readCsv(text) })
         } catch (error) {
@@ -74,6 +89,7 @@ export async function openFiles(uploads: Upload[]): Promise<Database> {
     for (const row of table.rows) csv.row(raw, at, [...row])
     raw.total = table.total
     if (table.columns.some((c) => c.name === 'id')) csv.index(name, ['id'])
+    csv.notes.push(...table.notes.map((n) => (csvTables.length > 1 ? `${name}: ${n}` : n)))
   }
   return csv.finish(csvTables.length === 1 ? base(uploads[0].name) : `${csvTables.length} CSV files`)
 }

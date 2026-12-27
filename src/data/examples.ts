@@ -1,5 +1,5 @@
 export interface Example {
-  group: 'Start here' | 'Joins' | 'Subqueries' | 'Indexes' | 'Groups and windows' | 'Changing data'
+  group: 'Start here' | 'Joins' | 'Subqueries' | 'Indexes' | 'Groups and windows' | 'Changing data' | 'About the table you added'
   title: string
   /** What the query does, for someone who can't read SQL yet. */
   about: string

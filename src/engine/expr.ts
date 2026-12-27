@@ -1,5 +1,5 @@
 import type { ColType, Expr, Frame, OrderItem, Row, Value } from './ast.ts'
-import * as dates from './dates.ts'
+import { FUNCTIONS, numeric } from './functions.ts'
 
 export const TRUE: Expr = { kind: 'lit', value: 1, type: 'BOOLEAN' }
 export const FALSE: Expr = { kind: 'lit', value: 0, type: 'BOOLEAN' }
@@ -99,7 +99,7 @@ export function show(e: Expr, parent = 0): string {
     case 'cast': return `CAST(${show(e.arg)} AS ${e.type})`
     case 'agg': {
       const separator = e.separator === undefined || e.separator === ',' ? '' : `, '${e.separator.replaceAll("'", "''")}'`
-      return `${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${e.arg ? show(e.arg) : '*'}${separator}${e.order?.length ? ` ORDER BY ${showOrder(e.order)}` : ''})`
+      return `${e.fn}(${e.distinct ? 'DISTINCT ' : ''}${e.arg ? show(e.arg) : '*'}${separator}${e.fraction === undefined ? '' : `, ${e.fraction}`}${e.order?.length ? ` ORDER BY ${showOrder(e.order)}` : ''})`
     }
     case 'outer': return e.id.startsWith('#') ? e.name : e.id
     case 'sub': return e.mode === 'scalar' ? e.text : e.mode === 'exists' ? `EXISTS ${e.text}` : wrap(4, `${show(e.arg!, 4)} IN ${e.text}`)
@@ -122,68 +122,6 @@ export function showFrame(f: Frame) {
   const edge = (e: Frame['start']) =>
     e.kind === 'current' ? 'CURRENT ROW' : `${e.kind === 'unbounded' ? 'UNBOUNDED' : Math.abs(e.offset)} ${e.offset < 0 ? 'PRECEDING' : 'FOLLOWING'}`
   return `${f.unit.toUpperCase()} BETWEEN ${edge(f.start)} AND ${edge(f.end)}`
-}
-
-// ── functions ──────────────────────────────────────────────────────
-
-interface Fn {
-  /** Argument types, or 'any'. A trailing '?' marks an optional argument. */
-  args: string[]
-  type: ColType | 'same'
-  run: (args: Value[]) => Value
-  /** True when any NULL argument makes the result NULL. */
-  strict: boolean
-  /** True when the result can be NULL even if no argument is, as for a date that can't be read. */
-  partial?: boolean
-}
-
-const numeric = (n: number) => (Number.isFinite(n) ? n : null)
-
-export const FUNCTIONS: Record<string, Fn> = {
-  UPPER: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => asciiCase(String(s), true) },
-  LOWER: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => asciiCase(String(s), false) },
-  LENGTH: { args: ['TEXT'], type: 'INTEGER', strict: true, run: ([s]) => [...String(s)].length },
-  LTRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/^ +/, '') },
-  RTRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/ +$/, '') },
-  INSTR: { args: ['TEXT', 'TEXT'], type: 'INTEGER', strict: true, run: ([s, part]) => instr(String(s), String(part)) },
-  SIGN: { args: ['number'], type: 'INTEGER', strict: true, run: ([n]) => Math.sign(n as number) + 0 },
-  FLOOR: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.floor(n as number) + 0 },
-  CEIL: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.ceil(n as number) + 0 },
-  DATE: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.DATE },
-  TIME: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.TIME },
-  DATETIME: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.DATETIME },
-  STRFTIME: { args: ['TEXT', 'TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'TEXT', strict: true, partial: true, run: dates.STRFTIME },
-  JULIANDAY: { args: ['TEXT', 'TEXT?', 'TEXT?', 'TEXT?', 'TEXT?'], type: 'REAL', strict: true, partial: true, run: dates.JULIANDAY },
-  TRIM: { args: ['TEXT'], type: 'TEXT', strict: true, run: ([s]) => String(s).replace(/^ +| +$/g, '') },
-  REPLACE: { args: ['TEXT', 'TEXT', 'TEXT'], type: 'TEXT', strict: true, run: ([s, from, to]) => (from === '' ? s : String(s).replaceAll(String(from), () => String(to))) },
-  ABS: { args: ['number'], type: 'same', strict: true, run: ([n]) => Math.abs(n as number) },
-  ROUND: { args: ['number', 'INTEGER?'], type: 'REAL', strict: true, run: ([n, digits = 0]) => roundTo(n as number, digits as number) },
-  SUBSTR: { args: ['TEXT', 'INTEGER', 'INTEGER?'], type: 'TEXT', strict: true, run: ([s, start, length]) => substr(String(s), start as number, length as number | undefined) },
-}
-
-/** SQLite only changes the case of ASCII letters. */
-function asciiCase(s: string, upper: boolean) {
-  return upper ? s.replace(/[a-z]/g, (c) => c.toUpperCase()) : s.replace(/[A-Z]/g, (c) => c.toLowerCase())
-}
-
-/** Position of the first match, counting from 1, or 0 */
-function instr(s: string, part: string) {
-  const at = s.indexOf(part)
-  return at < 0 ? 0 : [...s.slice(0, at)].length + 1
-}
-
-/** toFixed rounds the exact binary value and sends ties away from zero, which is what SQLite does. */
-function roundTo(n: number, digits: number) {
-  return Number(n.toFixed(Math.max(0, Math.min(30, digits)))) + 0
-}
-
-/** SQL's SUBSTR counts from 1, counts from the end when negative, and treats 0 as "one before the start". */
-function substr(s: string, start: number, length?: number) {
-  const chars = [...s]
-  let from = start > 0 ? start - 1 : start < 0 ? chars.length + start : -1
-  let to = length === undefined ? chars.length : from + length
-  if (length !== undefined && length < 0) [from, to] = [from + length, from]
-  return chars.slice(Math.max(0, from), Math.max(0, to)).join('')
 }
 
 // ── evaluation ─────────────────────────────────────────────────────
@@ -293,7 +231,7 @@ export function compile(e: Expr, slots: Map<string, number>, params: Params = NO
       const fn = FUNCTIONS[e.name]
       return (row) => {
         const values = args.map((a) => a(row))
-        return values.includes(null) ? null : fn.run(values)
+        return fn.strict && values.includes(null) ? null : fn.run(values)
       }
     }
     case 'outer': {
@@ -355,13 +293,13 @@ function compileBinary(e: Extract<Expr, { kind: 'bin' }>, sub: (x: Expr) => Comp
 }
 
 function likeToRegex(pattern: string, escape?: string) {
-  const plain = (c: string) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const plain = (c: string) => c.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
   let body = ''
   const chars = [...pattern]
   for (let i = 0; i < chars.length; i++) {
-    const c = chars[i]
-    if (c === escape && i + 1 < chars.length) body += plain(chars[++i])
-    else body += c === '%' ? '[\\s\\S]*' : c === '_' ? '[\\s\\S]' : plain(c)
+    let c = chars[i]
+    if (c === escape && i + 1 < chars.length) c = chars[++i], body += /[a-z]/i.test(c) ? `[${c.toLowerCase()}${c.toUpperCase()}]` : plain(c)
+    else body += c === '%' ? '[\\s\\S]*' : c === '_' ? '[\\s\\S]' : /[a-z]/i.test(c) ? `[${c.toLowerCase()}${c.toUpperCase()}]` : plain(c)
   }
-  return new RegExp(`^${body}$`, 'i')
+  return new RegExp(`^${body}$`, 'u') // like SQLite, only A to Z ignore upper and lower case
 }

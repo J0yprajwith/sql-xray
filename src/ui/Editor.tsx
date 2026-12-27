@@ -6,7 +6,8 @@ const KEYWORDS = new Set(
   `select distinct from join inner left outer cross on where group by having order asc desc limit offset as and or not in is null
    like between case when then else end true false cast with union all intersect except exists right full
    over partition rows range groups unbounded preceding following current row recursive values using natural filter nulls first last
-   window escape insert into update set delete create drop table index if integer real text`.split(/\s+/),
+   window escape insert into update set delete create drop table index if integer real text alter add rename column view replace primary key unique
+   default check references truncate explain ilike regexp interval any some fetch only rowcount varchar int date`.split(/\s+/),
 )
 
 interface Piece {
@@ -40,13 +41,19 @@ interface Props {
   onUndo?: () => void
   onChange: (sql: string) => void
   onRun: () => void
+  /** Runs the query with a mistake corrected. */
+  onFix: (sql: string) => void
   error: EngineError | null
   busy: boolean
+  /** More buttons for the row below the query. */
+  children?: React.ReactNode
 }
 
-export function Editor({ sql, onChange, onRun, onUndo, error, busy }: Props) {
+export function Editor({ sql, onChange, onRun, onUndo, onFix, error, busy, children }: Props) {
   const back = useRef<HTMLPreElement>(null)
   const pieces = useMemo(() => highlight(sql, error?.pos ?? null), [sql, error])
+  // Only offer the correction while the word it's about is still there.
+  const wrong = error?.fix ? pieces.find((p) => p.kind.endsWith('wrong')) : undefined
 
   return (
     <form
@@ -83,9 +90,19 @@ export function Editor({ sql, onChange, onRun, onUndo, error, busy }: Props) {
           }}
         />
       </div>
-      {error && <p id="sql-error" className="error" role="alert">{error.message}</p>}
+      {error && (
+        <div className="mistake">
+          <p id="sql-error" className="error" role="alert">{error.message}</p>
+          {wrong && (
+            <button type="button" className="plain" onClick={() => onFix(sql.slice(0, error.pos!) + error.fix + sql.slice(error.pos! + wrong.text.length))}>
+              Change {wrong.text} to {error.fix}
+            </button>
+          )}
+        </div>
+      )}
       <button className="run" type="submit">{busy ? 'Running…' : 'Run query'}</button>
       {onUndo ? <button className="link" type="button" onClick={onUndo}>Undo my changes</button> : <span className="keys">or Ctrl + Enter</span>}
+      {children}
     </form>
   )
 }

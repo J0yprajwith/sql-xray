@@ -1,3 +1,4 @@
+import type { Link } from '../data/database.ts'
 import type { Example } from '../data/examples.ts'
 import type { Column } from '../engine/catalog.ts'
 import type { Analysis, RuleId } from '../engine/index.ts'
@@ -23,6 +24,8 @@ export interface DatabaseInfo {
   labels: Record<string, string>
   /** What was left out or changed while the file was read. */
   notes: string[]
+  /** Columns that point to a row of another table. */
+  links: Link[]
   questions: Example[]
 }
 
@@ -34,6 +37,8 @@ export type Request = { id: number } & (
       disabled: RuleId[]
       /** Keep the effect of a statement that changes something. Otherwise it's only planned. */
       apply: boolean
+      /** True when this text was run before and only a switch has changed since. The statements before the last one are done already. */
+      again?: boolean
     }
   /** Open a file in place of the current database. */
   | { type: 'open'; files: File[] }
@@ -47,6 +52,8 @@ export type Request = { id: number } & (
 /** What the database looks like after a request. */
 export interface State {
   tables: TableInfo[]
+  /** Saved queries that work like tables. */
+  views: { name: string; columns: string[] }[]
   indexes: IndexKey[]
 }
 
@@ -56,10 +63,21 @@ export type Reply = { id: number } & (
       analysis: Analysis | null
       /** What happened, for anything that isn't a query. */
       message: string | null
+      /** For a script: what the statements before the last one did. */
+      before?: string[]
       /** The name of a table that was just added from a file. */
       added?: string
-      /** Set when a different database is now open. */
+      /** Set when a different database is now open, or this one has new questions. */
       database?: DatabaseInfo
     } & State)
-  | { ok: false; message: string; pos: number | null; about: 'query' | 'open' | 'add' }
+  | {
+      ok: false
+      message: string
+      pos: number | null
+      /** What to write instead of the word at `pos`. */
+      fix: string | null
+      about: 'query' | 'open' | 'add'
+      /** Set when a script stopped part of the way, after changing something. */
+      state?: State
+    }
 )

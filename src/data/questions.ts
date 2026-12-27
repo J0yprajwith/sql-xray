@@ -38,6 +38,17 @@ const single = (name: string) =>
 /** Several of them, for tables named after a single one: track to tracks. */
 const several = (name: string) =>
   SAME.test(name) || single(name) !== name ? name : /[^aeiou]y$/.test(name) ? name.replace(/y$/, 'ies') : /(s|x|ch|sh)$/.test(name) ? `${name}es` : `${name}s`
+/** Things that tables are often named after one of. Other names, such as sales_messy, don't read well as "sales messies". */
+const THINGS = new Set(`account actor address album animal appointment article artist author bill book booking branch brand budget car card case category city class client comment company
+  contact contract country course customer department device doctor document driver employee event exam expense film flight game genre goal group guest hotel image invoice item job journey language lead
+  lecture lesson line loan location machine manager match medicine member message movie office order page part passenger patient payment person phone photo place player playlist post product project
+  property province purchase question rating reading region rental report request reservation restaurant review rider ride role room route sale school score season section seller sensor service session
+  shipment shop show song state station stop store student subject subscription supplier tag task teacher team term ticket track transaction transfer trip unit user vehicle vendor visit visitor warehouse worker`.split(/\s+/))
+/** Whether a name can be counted in English: orders, order items, customer. */
+const countable = (name: string) => {
+  const last = name.split(' ').at(-1)!
+  return SAME.test(last) || THINGS.has(last) || (THINGS.has(single(last)) || (single(last) !== last && /^[a-z]{4,}$/.test(last)))
+}
 
 /**
  * Links between tables that the file doesn't spell out. A column called customer_id is taken to point to customers.id
@@ -84,6 +95,9 @@ function study(table: Table, links: Link[]): Facts[] {
     if (text && values.every((v) => /^\d{4}-\d\d-\d\d/.test(v as string))) return { ...base, kind: 'date' }
     const long = text && values.some((v) => (v as string).length > 60)
     if (unique && CODE.test(name)) return { ...base, kind: 'key' }
+    // 1, 2, 3 and so on number the rows, whatever the column is called.
+    const bounds = stats.bounds as number[]
+    if (unique && type === 'INTEGER' && stats.nullFraction === 0 && bounds.at(-1)! - bounds[0] < table.count * 1.5) return { ...base, kind: 'key' }
     if (text && !long && (NAMES.includes(name) || /name$|title$/.test(name)) && stats.distinct > table.count * 0.3) return { ...base, kind: 'name' }
     if (/^(first|last|middle|sur|given|family)_?name$/.test(name)) return { ...base, kind: 'other' }
     if (!long && stats.distinct >= 2 && stats.distinct <= Math.min(40, table.count / 3) && (text ? !CODE.test(name) || stats.distinct <= 12 : stats.distinct <= 8 && !AMOUNTS.test(name) && !CODE.test(name))) return { ...base, kind: 'group' }
@@ -94,12 +108,13 @@ function study(table: Table, links: Link[]): Facts[] {
 
 /**
  * Writes starter questions for a database nobody has described. Each one comes from a pattern that fits the tables,
- * and only questions that run and have an answer are kept.
+ * and only questions that run and have an answer are kept. `about` limits them to those that use one of these tables.
  */
-export function writeQuestions(catalog: Catalog, links: Link[], labels: Record<string, string> = {}): Example[] {
-  const tables = [...catalog.tables.values()].filter((t) => t.count > 0).sort((a, b) => b.count - a.count)
+export function writeQuestions(catalog: Catalog, links: Link[], labels: Record<string, string> = {}, about?: ReadonlySet<string>): Example[] {
+  const all = [...catalog.tables.values()].filter((t) => t.count > 0).sort((a, b) => b.count - a.count)
+  const tables = about ? all.filter((t) => about.has(t.name)) : all
   if (!tables.length) return []
-  const facts = new Map(tables.map((t) => [t.name, study(t, links)]))
+  const facts = new Map(all.map((t) => [t.name, study(t, links)]))
   const of = (t: Table, kind: Facts['kind']) => facts.get(t.name)!.filter((f) => f.kind === kind)
   const amount = (t: Table) => of(t, 'amount').sort((a, b) => Number(AMOUNTS.test(b.name)) - Number(AMOUNTS.test(a.name)))[0]
   const nameOf = (t: Table) => of(t, 'name').sort((a, b) => (NAMES.indexOf(a.name) + 99) % 99 - ((NAMES.indexOf(b.name) + 99) % 99))[0]
@@ -107,8 +122,10 @@ export function writeQuestions(catalog: Catalog, links: Link[], labels: Record<s
   const say = (name: string) => labels[name] ?? name
   const w = (name: string) => (written(name) === name ? say(name) : written(name))
   /** The rows of a table, one of them, and a column, in plain English. */
-  const many = (t: Table) => several(words(say(t.name)))
-  const one = (t: Table) => single(words(say(t.name)))
+  const many = (t: Table) => (countable(words(say(t.name))) ? several(words(say(t.name))) : `rows of ${say(t.name)}`)
+  const one = (t: Table) => (countable(words(say(t.name))) ? single(words(say(t.name))) : `row of ${say(t.name)}`)
+  /** "for each city", or "for each value of active" when the values are only 0 and 1. */
+  const each = (f: Facts) => (f.text ? read(f.name) : `value of ${say(f.name)}`)
   const read = (name: string) => words(say(name))
   const totalOf = (name: string) => (/total|sum/.test(name) ? `sum_of_${name}` : `total_${name}`)
   const col = (t: Table, c: string) => `${w(t.name)}.${w(c)}`
@@ -176,14 +193,14 @@ export function writeQuestions(catalog: Catalog, links: Link[], labels: Record<s
     .sort((x, y) => Number(y.few) - Number(x.few) || Number(y.group.text) - Number(x.group.text) || Number(!!amount(y.t)) - Number(!!amount(x.t)))
   firstOf(grouped, ({ t, group }) => {
     const a = amount(t)
-    return add('Start here', `How many ${many(t)} are there for each ${read(group.name)}?`,
+    return add('Start here', `How many ${many(t)} are there for each ${each(group)}?`,
       `GROUP BY puts the rows with the same ${say(group.name)} together. COUNT(*) then counts each group${a ? `, and AVG works out its average ${say(a.name)}` : ''}.`,
       `SELECT ${w(group.name)}, COUNT(*) AS how_many${a ? `,\n       ROUND(AVG(${w(a.name)}), 2) AS average_${a.name}` : ''}\nFROM ${w(t.name)}\nGROUP BY ${w(group.name)}\nORDER BY how_many DESC`)
   })
 
   const joins = links
     .map((l) => ({ ...l, child: catalog.tables.get(l.table)!, parent: catalog.tables.get(l.toTable)! }))
-    .filter((j) => j.child?.count && j.parent?.count > 1 && j.child !== j.parent)
+    .filter((j) => j.child?.count && j.parent?.count > 1 && j.child !== j.parent && (!about || about.has(j.table) || about.has(j.toTable)))
     .sort((a, b) => Number(!!nameOf(b.parent)) - Number(!!nameOf(a.parent)) || b.child.count * b.parent.count - a.child.count * a.parent.count)
   const on = (j: (typeof joins)[number]) => `${col(j.parent, j.toColumn)} = ${col(j.child, j.column)}`
 
@@ -242,7 +259,7 @@ export function writeQuestions(catalog: Catalog, links: Link[], labels: Record<s
     const a = amount(t)
     if (!group) return false
     const label = nameOf(t) ?? keyOf(t)
-    return add('Groups and windows', `The top two ${many(t)} by ${read(a.name)} for each ${read(group.name)}`,
+    return add('Groups and windows', `The top two ${many(t)} by ${read(a.name)} for each ${each(group)}`,
       `RANK() numbers the rows of each ${say(group.name)} from the biggest ${say(a.name)} down. The outer query then keeps the first two.`,
       `SELECT *\nFROM (\n  SELECT ${[group.name, ...(label ? [label.name] : []), a.name].map(w).join(', ')},\n         RANK() OVER (PARTITION BY ${w(group.name)} ORDER BY ${w(a.name)} DESC) AS place\n  FROM ${w(t.name)}\n) ranked\nWHERE place <= 2\nORDER BY ${w(group.name)}, place`)
   })

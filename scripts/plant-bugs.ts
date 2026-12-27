@@ -23,6 +23,10 @@ const btree = 'src/engine/btree.ts'
 const flatten = 'src/engine/flatten.ts'
 const windows = 'src/engine/window.ts'
 const binder = 'src/engine/binder.ts'
+const rules = 'src/engine/rules.ts'
+const dates = 'src/engine/dates.ts'
+const dialect = 'src/engine/dialect.ts'
+const parser = 'src/engine/parser.ts'
 
 const BUGS: Bug[] = [
   { name: 'WHERE moves into the optional side of a LEFT JOIN', file: optimizer, code: 'left) ? goLeft : above).push(l)', broken: 'left) ? goLeft : goRight).push(l)' },
@@ -71,6 +75,17 @@ const BUGS: Bug[] = [
   { name: 'A subquery that needs both sides of an outer join only gets one', file: binder, code: 'else if (fits(other)) [e, plan]', broken: 'else if (true) [e, plan]' },
   { name: 'USING takes its value from the side that can be missing', file: binder, code: "join.type === 'right' ? r :", broken: "join.type === 'right' ? l :" },
   { name: 'Two subqueries with the same alias share their columns', file: binder, code: 'for (let n = 2; this.aliases.has(alias); n++) alias = `${wanted}_${n}`', broken: '' },
+  { name: 'Two NULLs in a unique column count as the same value', file: rules, code: 'if (values.includes(null)) continue', broken: '' },
+  { name: 'An update is compared with the rows it replaces', file: rules, code: 'row && !replaced.has(id)', broken: 'row' },
+  { name: 'UPDATE … FROM quietly takes the last of several values', file: rules, code: 'if (before?.some((v, i) => v !== row[i])) throw', broken: 'if (false) throw' },
+  { name: 'One month after 31 January is in March', file: dates, code: 'Math.min(d.getUTCDate(), new Date', broken: 'Math.max(d.getUTCDate(), new Date' },
+  { name: 'Time zones are ignored', file: dates, code: 'return offset ? new Date', broken: 'return false ? new Date' },
+  { name: 'DATEDIFF counts from the later date', file: dialect, code: "[text('day'), args[1], args[0]]", broken: "[text('day'), args[0], args[1]]" },
+  { name: 'GROUP BY a primary key lets columns of other tables through', file: binder, code: '&& settled.has(ownerOf(e.id))', broken: '' },
+  { name: 'ROLLUP leaves out the grand total', file: parser, code: 'columns.slice(0, columns.length - i)), []]', broken: 'columns.slice(0, columns.length - i))]' },
+  { name: 'A dropped column takes its table\'s other indexes along', file: 'src/engine/catalog.ts', code: 'return now < 0 ? []', broken: 'return now !== 0 ? []' },
+  { name: '03/04/2025 is taken to be in March', file: 'src/data/tidy.ts', code: ": 'unclear'", broken: ': (v) => read(fits[1])(v)!' },
+  { name: 'UPDATE in a SQL file is stepped over', file: 'src/data/script.ts', code: "word === 'UPDATE' || word === 'DELETE'", broken: "word === 'DELETE'" },
 ]
 
 const root = join(import.meta.dirname, '..')
@@ -86,7 +101,7 @@ async function survives(bug: Bug): Promise<boolean> {
   })
   try {
     // The quick tests go first, so most bugs are caught in a second or two.
-    return (await passes(['tests/btree.test.ts', 'tests/engine.test.ts', 'tests/writes.test.ts'])) && (await passes(['tests/sqlite.test.ts']))
+    return (await passes(['tests/btree.test.ts', 'tests/engine.test.ts', 'tests/writes.test.ts', 'tests/rules.test.ts', 'tests/dialect.test.ts', 'tests/files.test.ts'])) && (await passes(['tests/sqlite.test.ts']))
   } finally {
     rmSync(copy, { recursive: true, force: true })
   }

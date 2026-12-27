@@ -2,16 +2,28 @@ import { useEffect, useRef, useState } from 'react'
 import { EXAMPLES } from '../data/examples.ts'
 import { RULES, written } from '../engine/index.ts'
 import type { Analysis, RuleId, TracedStep } from '../engine/index.ts'
+import { Answer, CopyButton } from './Answer.tsx'
 import { Editor } from './Editor.tsx'
 import { Film, Prose } from './Film.tsx'
 import { count, rows } from './describe.ts'
+import { addToHistory, linkTo, readHistory, readLink, rememberInAddress } from './link.ts'
+import type { Link } from '../data/database.ts'
 import type { DatabaseId, IndexKey } from './protocol.ts'
 import { useEngine } from './useEngine.ts'
 
 const same = (a: IndexKey, b: IndexKey) => a.table === b.table && a.column === b.column
 const OWN = -1
+/** The reader's own latest queries come after that in the list: -2, -3 and so on. */
+const recent = (i: number) => OWN - 1 - i
 /** With more tables than this, the page lists the first few and offers the rest. */
 const MANY = 12
+
+/** Whether one query can pass for an edited version of another, because they read a table in common. */
+function related(a: string, b: string, tables: { name: string }[]) {
+  const words = (sql: string) => new Set(sql.toLowerCase().match(/[\p{L}\d_]+/gu))
+  const [x, y] = [words(a), words(b)]
+  return tables.some((t) => x.has(t.name) && y.has(t.name))
+}
 
 /** Something the reader switched on or off, and how much work the plan took before that. */
 interface Tweak {
@@ -21,11 +33,18 @@ interface Tweak {
 }
 
 export function App() {
+  /** What the address asks for: a query on one of the samples. */
+  const [link] = useState(readLink)
+  const first = link.sql ?? EXAMPLES[0].sql
   /** Position in the list of questions. It stays the same while the reader edits the query. */
-  const [example, setExample] = useState(0)
-  const [sql, setSql] = useState(EXAMPLES[0].sql)
-  /** The last statement that was run, and how many times something has been run. */
-  const [ran, setRan] = useState({ sql: EXAMPLES[0].sql, n: 0 })
+  const [example, setExample] = useState(() => (link.database === 'tiffin' ? EXAMPLES.findIndex((e) => e.sql === first) : OWN))
+  const [sql, setSql] = useState(first)
+  /** The last statement that was run, whether the Run button did it, and how many times something has been run. */
+  const [ran, setRan] = useState({ sql: first, own: false, n: 0 })
+  const [history, setHistory] = useState(() => readHistory(link.database))
+  const wanted = useRef(link.database === 'bank' ? link.sql : null)
+  /** The last thing the reader typed that isn't one of the questions. */
+  const draft = useRef('')
   const [disabled, setDisabled] = useState<RuleId[]>([])
   const [stage, setStage] = useState<TracedStep['id']>('written')
   const [tweak, setTweak] = useState<Tweak | null>(null)
@@ -35,35 +54,49 @@ export function App() {
   const [allTables, setAllTables] = useState(false)
   const { result, state, setState, database, error, fileError, busy, send } = useEngine({
     onAdded: (table) => openTable(table),
-    onOpened: ({ questions }, fresh) => {
+    onOpened: ({ id, questions }, fresh) => {
       setAllTables(false)
       setDisabled([])
-      setExample(questions.length ? 0 : OWN)
-      runQuery(questions[0]?.sql ?? `SELECT *\nFROM ${written(fresh.tables[0].name)}\nLIMIT 20`, false, fresh.indexes, [])
+      setHistory(readHistory(id))
+      const sql = wanted.current ?? questions[0]?.sql ?? `SELECT *\nFROM ${written(fresh.tables[0].name)}\nLIMIT 20`
+      wanted.current = null
+      setExample(questions.findIndex((q) => q.sql === sql))
+      runQuery(sql, false, fresh.indexes, [], id)
     },
   })
-  const { questions, labels } = database
+  const { questions, labels, links } = database
   const label = (name: string) => labels[name] ?? name
   const inSql = (name: string) => (written(name) === name ? label(name) : written(name))
   const [opened, setOpened] = useState<string | null>(null)
   if (database.id === 'own' && opened !== database.title) setOpened(database.title)
-  const { tables, indexes } = state
+  const { tables, views, indexes } = state
   const analysis = result?.analysis ?? null
 
   /** Only the Run button applies changes. Picking an example or trying an index just shows the plan. */
-  const runQuery = (text: string, apply: boolean, using = indexes, off = disabled) => {
+  const runQuery = (text: string, apply: boolean, using = indexes, off = disabled, on = database.id) => {
     setSql(text)
+    if (apply && chosen && !related(text, chosen.sql, tables)) setExample(OWN)
     setStage('written')
     setTweak(null)
-    setRan(({ n }) => ({ sql: text, n: n + 1 }))
+    setRan(({ n }) => ({ sql: text, own: apply, n: n + 1 }))
+    rememberInAddress(on, on === 'tiffin' && text === EXAMPLES[0].sql ? null : text)
     send({ type: 'run', sql: text, indexes: using, disabled: off, apply })
   }
+  /** Nothing the reader typed gets lost when another query takes its place. */
+  const keepDraft = () => {
+    if (!sql.trim() || questions.some((q) => q.sql === sql) || history.includes(sql)) return
+    draft.current = sql
+    if (chosen || sql === ran.sql) setHistory(addToHistory(database.id, history, sql))
+  }
   const pick = (i: number) => {
-    setExample(i)
-    if (i === OWN) setSql('')
+    keepDraft()
+    setExample(Math.max(i, OWN))
+    if (i < OWN) runQuery(history[recent(i)], false)
+    else if (i === OWN) setSql(draft.current)
     else runQuery(questions[i].sql, false)
   }
   const openTable = (table: string) => {
+    keepDraft()
     setExample(OWN)
     runQuery(`SELECT *\nFROM ${inSql(table)}\nLIMIT 20`, false)
     show(answer.current)
@@ -73,14 +106,26 @@ export function App() {
     const now = analysis?.steps.at(-1)
     setTweak({ kind, what, before: now && !now.stopped ? now.work : null })
     setStage(kind === 'index' ? 'index' : 'prune')
-    send({ type: 'run', sql: ran.sql, indexes, disabled, apply: false, ...change })
+    send({ type: 'run', sql: ran.sql, indexes, disabled, apply: false, again: ran.own, ...change })
   }
-  useEffect(() => send({ type: 'run', sql: EXAMPLES[0].sql, indexes: state.indexes, disabled: [], apply: false }), [send])
+  useEffect(() => {
+    if (link.database === 'bank') send({ type: 'switch', to: 'bank' })
+    else send({ type: 'run', sql: first, indexes: state.indexes, disabled: [], apply: false })
+    // A link pasted over this one's address should open too.
+    const reload = () => location.reload()
+    addEventListener('hashchange', reload)
+    return () => removeEventListener('hashchange', reload)
+  }, [send])
+  // Keep a query of the reader's own once it has worked, and on a phone, go down to its answer.
+  useEffect(() => {
+    if (result && ran.own && answer.current && answer.current.getBoundingClientRect().top > innerHeight * 0.75) show(answer.current)
+    if (result && ran.own && !questions.some((q) => q.sql === ran.sql)) setHistory((list) => addToHistory(database.id, list, ran.sql))
+  }, [result])
 
   const toggleIndex = (key: IndexKey) => {
     const had = indexes.some((i) => same(i, key))
     const next = had ? indexes.filter((i) => !same(i, key)) : [...indexes, key]
-    setState({ tables, indexes: next })
+    setState({ tables, views, indexes: next })
     again('index', `${had ? 'Without' : 'With'} an index on \`${key.table}.${key.column}\``, { indexes: next })
   }
   const toggleRule = (id: RuleId) => {
@@ -99,6 +144,7 @@ export function App() {
     send({ type: 'open', files })
   }
   const dragging = useDrop(openFiles)
+  const notes = database.notes.length > 0 && <ul>{database.notes.map((n) => <li key={n}><Prose text={n} /></li>)}</ul>
 
   const steps = analysis?.steps ?? []
   const found = steps.findIndex((s) => s.id === stage)
@@ -107,6 +153,9 @@ export function App() {
   const next = chosen && questions[example + 1]
   const total = tables.reduce((sum, t) => sum + t.count, 0)
   const listed = allTables ? tables : tables.slice(0, MANY)
+
+  /** Read out by screen readers when the answer changes. */
+  const spoken = busy === 'open' || busy === 'add' ? 'Reading the file' : busy || error ? '' : analysis ? (analysis.kind === 'query' ? `Answer: ${rows(analysis.total)}` : result?.message ?? 'This query changes the data') : result?.message ?? ''
 
   /** What the last switch did, repeated next to the switches because the headline may be off the screen. */
   const effect = (kind: Tweak['kind']) => tweak?.kind === kind && !busy && analysis && (
@@ -126,19 +175,24 @@ export function App() {
           <ThemeSwitch />
         </nav>
       </header>
-      <main aria-busy={!!busy}>
+      <main aria-busy={!!busy} inert={busy === 'open' || busy === 'add'}>
+        <p className="unseen" role="status">{spoken}</p>
         <div className="band split first">
           <section className="ask" aria-label="Your question" ref={top}>
             <div className="source">
               <label className="examples">
                 <span>Database</span>
-                <select id="database" value={database.id} onChange={(e) => send({ type: 'switch', to: e.target.value as DatabaseId })}>
+                <select id="database" value={database.id} onChange={(e) => {
+                  keepDraft()
+                  draft.current = ''
+                  send({ type: 'switch', to: e.target.value as DatabaseId })
+                }}>
                   <option value="tiffin">Food delivery (sample)</option>
                   <option value="bank">Banking (sample)</option>
                   {opened && <option value="own">{opened}</option>}
                 </select>
               </label>
-              <FilePicker id="open" accept=".db,.db3,.sqlite,.sqlite3,.s3db,.sql,.dump,.csv,.tsv,.txt,.gz" onPick={openFiles}>
+              <FilePicker id="open" accept=".db,.db3,.sqlite,.sqlite3,.s3db,.sql,.dump,.csv,.tsv,.txt,.xlsx,.xlsm,.json,.jsonl,.ndjson,.zip,.gz" onPick={openFiles}>
                 {busy === 'open' ? 'Opening…' : 'Open your own'}
               </FilePicker>
             </div>
@@ -149,9 +203,10 @@ export function App() {
                   {count(tables.length)} table{tables.length === 1 ? '' : 's'}, {rows(total)}. The file stays in this browser tab.
                   {questions.length > 0 && ' The questions below were written from its tables automatically, so check that they make sense for your data.'}
                 </p>
-                {database.notes.length > 0 && <ul>{database.notes.map((n) => <li key={n}>{n}</li>)}</ul>}
+                {notes}
               </div>
             )}
+            {database.id !== 'own' && notes && <div className="loaded">{notes}</div>}
             <label className="examples">
               <span>Pick a question</span>
               <select id="example" value={example} onChange={(e) => pick(Number(e.target.value))}>
@@ -161,37 +216,51 @@ export function App() {
                   </optgroup>
                 ))}
                 <option value={OWN}>Write my own query</option>
+                {history.length > 0 && (
+                  <optgroup label="Your latest queries">
+                    {history.map((q, i) => <option key={q} value={recent(i)}>{q.replace(/\s+/g, ' ').slice(0, 70)}</option>)}
+                  </optgroup>
+                )}
               </select>
             </label>
             <p className="about">
-              {chosen ? chosen.about : 'Start with SELECT and the columns you want, then FROM and a table. These are the tables and their columns:'}
+              {chosen ? <>{sql !== chosen.sql && <b>You've changed this one. It started as: </b>}{chosen.about}</> : 'Start with SELECT and the columns you want, then FROM and a table. The tables and their columns are listed below.'}
             </p>
-            {!chosen && (
-              <dl className="crib">
-                {tables.slice(0, MANY).map((t) => <div key={t.name}><dt>{inSql(t.name)}</dt><dd>{t.columns.map((c) => inSql(c.name)).join(', ')}</dd></div>)}
-                {tables.length > MANY && <div><dt /><dd>and {count(tables.length - MANY)} more, listed under Tables</dd></div>}
-              </dl>
-            )}
             <Editor
               sql={sql}
               onChange={setSql}
               onRun={() => runQuery(sql, true)}
               onUndo={chosen && sql !== chosen.sql ? () => runQuery(chosen.sql, false) : undefined}
               error={error}
+              onFix={(text) => runQuery(text, false)}
               busy={busy === 'run'}
-            />
+            >
+              {database.id !== 'own' && sql.trim() && <CopyButton text={() => linkTo(database.id, sql)!} done="Link copied">Copy a link to this query</CopyButton>}
+            </Editor>
+            {!chosen && (
+              <dl className="crib">
+                {tables.slice(0, MANY).map((t) => <div key={t.name}><dt>{inSql(t.name)}</dt><dd>{t.columns.map((c, i) => <span key={c.name}>{i > 0 && ', '}{inSql(c.name)} <small>{c.type.toLowerCase()}</small></span>)}</dd></div>)}
+                {links.length > 0 && <div><dt>To join</dt><dd>{links.slice(0, MANY).map((l) => `${inSql(l.table)}.${inSql(l.column)} = ${inSql(l.toTable)}.${inSql(l.toColumn)}`).join(', ')}</dd></div>}
+                {tables.length > MANY && <div><dt /><dd>and {count(tables.length - MANY)} more, listed under Tables</dd></div>}
+              </dl>
+            )}
             {chosen?.tryThis && <p className="try"><b>Try this.</b> {chosen.tryThis}</p>}
+            <Syntax />
           </section>
           <section className="answer" aria-label="Answer" ref={answer}>
             {analysis ? (
               <>
                 {error && <p className="outcome">Your last change has a mistake in it, so this is still the answer to the query before it.</p>}
-                <Answer key={ran.n} analysis={analysis} done={result!.message} label={label} />
+                {result!.before && <Before did={result!.before} />}
+                <Answer key={ran.n} analysis={analysis} done={result!.message ?? (ran.own ? 'This change has been made already. The plan below is for making it once more.' : null)} label={label} />
               </>
             ) : (
-              <p className="outcome">
-                {error ? 'Fix the query to see its answer.' : result?.message ?? (result ? 'This changes tables or indexes, so it has no plan. Press Run query to do it.' : 'Working it out…')}
-              </p>
+              <>
+                {!error && result?.before && <Before did={result.before} />}
+                <p className="outcome">
+                  {error ? 'Fix the query to see its answer.' : result?.message ?? (result ? "This changes tables or indexes, so it has no plan. Press Run query to do it." : 'Working it out…')}
+                </p>
+              </>
             )}
           </section>
         </div>
@@ -253,8 +322,8 @@ export function App() {
             <p><Tick /> has an index</p>
             {effect('index')}
             <div className="actions">
-              <FilePicker id="add" accept=".csv,.tsv,.txt,text/csv" onPick={(files) => files.length && send({ type: 'add', files })}>
-                {busy === 'add' ? 'Adding…' : 'Add a CSV file as a table'}
+              <FilePicker id="add" accept=".csv,.tsv,.txt,.xlsx,.xlsm,.json,.jsonl,.ndjson,.zip,.gz,text/csv" onPick={(files) => files.length && send({ type: 'add', files })}>
+                {busy === 'add' ? 'Adding…' : 'Add a file as a table'}
               </FilePicker>
               <button className="plain" onClick={() => send({ type: 'reset' })}>Undo every change to the data</button>
             </div>
@@ -267,7 +336,7 @@ export function App() {
                 <dt>PostgreSQL</dt><dd><code>pg_dump -f mydb.sql mydb</code></dd>
                 <dt>MySQL, MariaDB</dt><dd><code>mysqldump --result-file=mydb.sql mydb</code></dd>
                 <dt>SQL Server</dt><dd>In Management Studio: Tasks, Generate Scripts, then Schema and data.</dd>
-                <dt>Excel and others</dt><dd>Save each sheet or table as CSV and open them all together.</dd>
+                <dt>Excel, CSV, JSON</dt><dd>Open the file. Each sheet becomes a table. You can pick several CSV files at once, or a zip of them.</dd>
               </dl>
               <p>It keeps up to 50,000 rows of each table. A web page can't connect to a running database server, so it needs a file.</p>
             </details>
@@ -277,17 +346,25 @@ export function App() {
               <div className="table" key={table}>
                 <h3>{label(table)} <small>{rows(n)}</small></h3>
                 <div className="chips">
-                  {columns.map(({ name }) => {
+                  {columns.map(({ name, type }) => {
                     const key = { table, column: name }
                     const on = indexes.some((i) => same(i, key))
                     return (
                       <button key={name} aria-pressed={on} aria-label={`Index on ${table}.${name}`} onClick={() => toggleIndex(key)}>
-                        {on && <Tick />}{label(name)}
+                        {on && <Tick />}{label(name)} <small>{type.toLowerCase()}</small>
                       </button>
                     )
                   })}
                 </div>
                 <button className="link" aria-label={`See rows of ${table}`} onClick={() => openTable(table)}>See rows</button>
+                <Links of={table} links={links} label={label} />
+              </div>
+            ))}
+            {views.map((v) => (
+              <div className="table view" key={v.name}>
+                <h3>{label(v.name)} <small>view</small></h3>
+                <p className="soft">A saved query you can use like a table. Its columns: {v.columns.map(inSql).join(', ')}</p>
+                <button className="link" aria-label={`See rows of ${v.name}`} onClick={() => openTable(v.name)}>See rows</button>
               </div>
             ))}
             {listed.length < tables.length && <div><button className="link" onClick={() => setAllTables(true)}>Show all {count(tables.length)} tables</button></div>}
@@ -337,6 +414,39 @@ function ThemeSwitch() {
   )
 }
 
+/** The columns of a table that point to other tables. */
+function Links({ of, links, label }: { of: string; links: Link[]; label: (name: string) => string }) {
+  const own = links.filter((l) => l.table === of)
+  if (!own.length) return null
+  return <p className="soft links">{own.map((l) => `${label(l.column)} points to ${label(l.toTable)}`).join(', ')}</p>
+}
+
+/** A short answer to "what can I write here?" */
+function Syntax() {
+  return (
+    <details>
+      <summary>What SQL works here?</summary>
+      <dl>
+        <dt>Asking</dt><dd>SELECT, JOIN of every kind, WHERE, GROUP BY with ROLLUP, HAVING, ORDER BY, LIMIT, subqueries, WITH and WITH RECURSIVE, UNION, INTERSECT, EXCEPT, and window functions such as RANK() OVER (…).</dd>
+        <dt>Changing</dt><dd>INSERT, UPDATE, DELETE, CREATE TABLE with keys and defaults, ALTER TABLE, CREATE VIEW, CREATE INDEX and DROP. Several statements can go together with a ; after each.</dd>
+        <dt>Functions</dt><dd>Text, numbers, dates and totals, by the names SQLite, PostgreSQL, MySQL and SQL Server use: SUBSTR and SUBSTRING, IFNULL and COALESCE, DATE_TRUNC, DATE_FORMAT, DATEDIFF, EXTRACT, STDDEV, MEDIAN and many more.</dd>
+        <dt>Not here</dt><dd>Stored procedures, triggers, variables, arrays, and random numbers, because each plan would get different ones.</dd>
+      </dl>
+    </details>
+  )
+}
+
+/** What the earlier statements of a script did. */
+function Before({ did }: { did: string[] }) {
+  if (!did.length) return null
+  return (
+    <ul className="notes" aria-label="What the statements before the last one did">
+      {did.slice(0, 6).map((d, i) => <li key={i}>{d}</li>)}
+      {did.length > 6 && <li>and {did.length - 6} more like these</li>}
+    </ul>
+  )
+}
+
 const Mark = () => (
   <svg className="mark" viewBox="0 0 32 32" aria-hidden="true">
     <path d="M0 0h24l8 8v24H0z" />
@@ -361,7 +471,8 @@ function FilePicker({ id, accept, onPick, children }: { id: string; accept: stri
         ref={input}
         id={id}
         type="file"
-        accept={accept}
+        // Phones grey out kinds of files they don't know, such as .db. What's inside decides anyway.
+        accept={matchMedia('(pointer: coarse)').matches ? undefined : accept}
         multiple
         hidden
         onChange={(e) => {
@@ -479,7 +590,7 @@ function Stages({ steps, at, onPick }: { steps: TracedStep[]; at: number; onPick
         }}
       >
         {steps.map((s, i) => (
-          <button key={s.id} role="tab" aria-selected={i === at} tabIndex={i === at ? 0 : -1} aria-label={`${s.title}: ${count(s.work)} row operations`} onClick={() => onPick(i)}>
+          <button key={s.id} role="tab" aria-controls="plan" aria-selected={i === at} tabIndex={i === at ? 0 : -1} aria-label={`${s.title}: ${count(s.work)} row operations`} onClick={() => onPick(i)}>
             <span className="track">
               <span className="figure">{s.stopped ? '>' : ''}{short(s.work)}</span>
               <span className="bar" style={{ '--height': height(i) } as React.CSSProperties} />
@@ -514,48 +625,5 @@ function Advice({ analysis, onAdd }: { analysis: Analysis; onAdd: (key: IndexKey
         {hints.map((h) => <div key={h}><p><Prose text={h} /></p></div>)}
       </div>
     </section>
-  )
-}
-
-const FEW = 5
-const MOST = 50
-
-/** The result of the query, or what became of the change it asked for. */
-function Answer({ analysis, done, label }: { analysis: Analysis; done: string | null; label: (name: string) => string }) {
-  const { columns, rows: all, kind, steps } = analysis
-  const [open, setOpen] = useState(false)
-  const shown = all.slice(0, open ? MOST : FEW)
-  if (steps[steps.length - 1].stopped) return null // the verdict says so
-  if (kind !== 'query') {
-    return (
-      <div className="results">
-        <h2>{done ? 'Done' : 'This query changes the data'}</h2>
-        <p className="outcome">{done ?? 'Nothing has changed yet. Press Run query to do it.'}</p>
-      </div>
-    )
-  }
-  return (
-    <div className="results">
-      <h2>Answer <small>{all.length ? rows(all.length) : 'no rows match'}</small></h2>
-      {all.length > 0 && (
-        <div className={all.length === 1 && columns.length <= 4 ? 'scroll solo' : 'scroll'} tabIndex={0} role="region" aria-label="Query result">
-          <table>
-            <thead><tr>{columns.map((c, i) => <th key={i} className={c.type === 'TEXT' ? '' : 'number'}>{label(c.name)}</th>)}</tr></thead>
-            <tbody>
-              {shown.map((row, i) => (
-                <tr key={i}>
-                  {row.map((v, j) => <td key={j} className={columns[j].type === 'TEXT' ? '' : 'number'}>{v === null ? <i>NULL</i> : String(v)}</td>)}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {all.length > FEW && (
-        <button className="plain" aria-expanded={open} onClick={() => setOpen(!open)}>
-          {open ? `Show only ${FEW} rows` : all.length > MOST ? `Show the first ${MOST} rows` : `Show all ${all.length} rows`}
-        </button>
-      )}
-    </div>
   )
 }

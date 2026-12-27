@@ -170,7 +170,7 @@ function read(bytes: Uint8Array, collector: Collector): Collector {
   // Search indexes keep their data in extra tables with names like posts_content. Those aren't for people to read.
   const virtual = schema.filter((s) => s.type === 'table' && /^\s*create\s+virtual/i.test(s.sql)).map((s) => s.name)
   for (const s of schema) {
-    if (s.type === 'view') collector.skipped('view')
+    if (s.type === 'view') collector.view(s.name, s.sql.replace(/^\s*CREATE\s+(TEMP(ORARY)?\s+)?VIEW/i, 'CREATE OR REPLACE VIEW'))
     if (s.type !== 'table' || s.name.startsWith('sqlite_')) continue
     if (virtual.includes(s.name)) {
       collector.skipped('table')
@@ -191,6 +191,7 @@ function read(bytes: Uint8Array, collector: Collector): Collector {
   if (!collector.tables.length && bytes[18] === 2) {
     throw new OpenError('This SQLite file looks empty. The program using it may keep new data in a second file ending in -wal. Close that program and try again.')
   }
+  if (bytes[18] === 2) collector.notes.push('This database can keep its newest rows in a second file ending in -wal, which a web page has no way to see. If rows are missing, close the program that uses the database and open it again here.')
   return collector
 }
 
@@ -227,7 +228,7 @@ function fill(file: File, root: number, def: TableDef, collector: Collector) {
     return true
   })
 
-  if (def.key.length) collector.index(def.name, def.key)
+  collector.key(def.name, def.key)
   for (const columns of def.indexes) collector.index(def.name, columns)
   for (const l of def.links) if (l.columns.length === 1) collector.link(def.name, l.columns[0], l.toTable, l.toColumns[0] ?? null)
 }

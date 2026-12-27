@@ -1,8 +1,11 @@
 import { SqlError } from './ast.ts'
-import { plainName } from './names.ts'
-import type { Body, ColType, Compound, Expr, Frame, JoinClause, OrderItem, Query, Select, Statement, Subquery, TableRef, Values } from './ast.ts'
-import type { Catalog, Table } from './catalog.ts'
-import { FUNCTIONS, children, columnsOf, joinAnd, mapChildren, show, some, splitAnd } from './expr.ts'
+import { closest, plainName, written } from './names.ts'
+import type { Body, Check, ColType, Compound, Expr, Frame, JoinClause, OrderItem, Query, Select, Statement, Subquery, TableRef, Values, View } from './ast.ts'
+import { Catalog } from './catalog.ts'
+import type { Table } from './catalog.ts'
+import { addTime, missing } from './dialect.ts'
+import { FUNCTIONS } from './functions.ts'
+import { children, columnsOf, joinAnd, mapChildren, show, some, splitAnd } from './expr.ts'
 import { ROW, node, ownerOf, schema } from './plan.ts'
 import type { AggSpec, Plan, SortKey, SubPlan, WindowSpec } from './plan.ts'
 
@@ -16,7 +19,8 @@ export interface BoundQuery {
   output: OutputColumn[]
 }
 
-const isNumber = (t: ColType) => t === 'INTEGER' || t === 'REAL' || t === 'NULL'
+/** TRUE counts as 1 and FALSE as 0. */
+const isNumber = (t: ColType) => t !== 'TEXT'
 const isCondition = (t: ColType) => t === 'BOOLEAN' || t === 'INTEGER' || t === 'NULL'
 const article = (t: ColType) => (t === 'INTEGER' ? 'an INTEGER' : `a ${t}`)
 
@@ -26,13 +30,29 @@ const article = (t: ColType) => (t === 'INTEGER' ? 'an INTEGER' : `a ${t}`)
  * each subquery again for every row that needs it.
  * It's correct and slow. Making it fast is the optimizer's job.
  */
-export function bind(query: Query, catalog: Catalog): BoundQuery {
-  return new Binder(catalog).query(query, null, new Map())
+export function bind(query: Query, catalog: Catalog, warnings: string[] = []): BoundQuery {
+  return new Binder(catalog, warnings).query(query, null, new Map())
 }
 
 /** The plan for a statement that changes the rows of a table. */
-export function bindWrite(s: Extract<Statement, { kind: 'insert' | 'update' | 'delete' }>, catalog: Catalog): Plan {
-  return new Binder(catalog).write(s)
+export function bindWrite(s: Extract<Statement, { kind: 'insert' | 'update' | 'delete' }>, catalog: Catalog, warnings: string[] = []): Plan {
+  return new Binder(catalog, warnings).write(s)
+}
+
+/** The rules of a table, ready to be tried on its rows. */
+export function bindChecks(checks: Check[], table: Table): Expr[] {
+  const scope = new Scope(new Binder(new Catalog()), null, new Map())
+  scope.sources.push({ alias: table.name, unique: table.name, of: table.name, columns: table.columns })
+  return checks.map((c) => {
+    const e = condition(only(scope.bind(c.expr), 'CHECK'), 'CHECK')
+    if (hasSubquery(e)) throw new SqlError("CHECK can't use a subquery.")
+    return e
+  })
+}
+/** The value a column gets when an INSERT doesn't mention it. */
+export function bindDefault(e: Expr, column: Table['columns'][number]): Expr {
+  const bound = new Scope(new Binder(new Catalog()), null, new Map()).bind(e)
+  return storable(adapt(bound, column.type), column, 'its DEFAULT', 0)
 }
 
 /** What a WITH name stands for, and the WITH names it can see itself. */
@@ -52,8 +72,12 @@ class Binder {
   aliases = new Set<string>()
   computed = 0
 
-  constructor(catalog: Catalog) {
+  /** Notes for the reader on things that work, but often not the way people expect. */
+  warnings: string[]
+
+  constructor(catalog: Catalog, warnings: string[] = []) {
     this.catalog = catalog
+    this.warnings = warnings
   }
 
   uniqueAlias(wanted: string) {
@@ -141,18 +165,27 @@ class Binder {
 
   write(s: Extract<Statement, { kind: 'insert' | 'update' | 'delete' }>): Plan {
     const table = this.catalog.find(s.table)
-    if (!table) throw new SqlError(`There's no table called ${s.table}.${suggest(s.table, [...this.catalog.tables.keys()])}`, s.pos)
+    if (!table && this.catalog.view(s.table)) throw new SqlError(`${s.table} is a view, and only tables can be changed. Change the table behind it.`, s.pos)
+    if (!table) throw unknown(`There's no table called ${s.table}.`, s.table, [...this.catalog.tables.keys()], s.pos)
     const position = (name: string, pos: number) => {
       const exact = table.columns.findIndex((c) => c.name === name)
       const at = exact >= 0 ? exact : table.columns.findIndex((c) => c.name === plainName(name))
-      if (at < 0) throw new SqlError(`${table.name} has no column called ${name}.${suggest(name, table.columns.map((c) => c.name))}`, pos)
+      if (at < 0) throw unknown(`${table.name} has no column called ${name}.`, name, table.columns.map((c) => c.name), pos)
       return at
     }
     const owner = this.owner()
 
     if (s.kind === 'insert') {
-      const { plan, output } = this.query(s.source, null, new Map())
       const targets = s.columns ? s.columns.map((c) => position(c.name, c.pos)) : table.columns.map((_, i) => i)
+      // '5' in quotes is fine for a column of numbers, as long as every row has something that reads as one.
+      const { body } = s.source
+      const source: Query = body.kind !== 'values' ? s.source
+        : { ...s.source, body: { ...body, rows: body.rows.map((row) => row.map((e, i) => {
+          const column = table.columns[targets[i]]
+          if (!column) return e
+          return e.kind === 'col' && e.name === 'default' && !e.table && !e.quoted ? (column.default ?? { kind: 'lit', value: null, type: 'NULL' }) : adapt(e, column.type)
+        })) } }
+      const { plan, output } = this.query(source, null, new Map())
       const twice = s.columns?.find((c, i) => s.columns!.findIndex((d) => d.name === c.name) < i)
       if (twice) throw new SqlError(`${twice.name} is listed twice.`, twice.pos)
       if (output.length !== targets.length) {
@@ -161,7 +194,8 @@ class Binder {
       const ids = schema(plan)
       const items = table.columns.map((c, i) => {
         const from = targets.indexOf(i)
-        const expr: Expr = from < 0 ? { kind: 'lit', value: null, type: 'NULL' } : { kind: 'col', id: ids[from], name: output[from].name, type: output[from].type }
+        if (from >= 0) this.rounds(output[from].type, c)
+        const expr: Expr = from < 0 ? (c.default ? bindDefault(c.default, c) : { kind: 'lit', value: null, type: 'NULL' }) : { kind: 'col', id: ids[from], name: output[from].name, type: output[from].type }
         return { id: `${owner}.${i}`, name: c.name, expr: storable(expr, c, output[from]?.name ?? c.name, s.pos) }
       })
       return node({ op: 'write', type: 'insert', table: table.name, input: node({ op: 'project', input: plan, items }), columns: table.columns.map((c) => c.name) })
@@ -171,6 +205,7 @@ class Binder {
     let plan = scope.add({ table: s.table, query: null, alias: s.alias, pos: s.pos })
     const row = `${schema(plan)[0].split('.')[0]}.${ROW}`
     if (plan.op === 'scan') plan = { ...plan, cols: [row, ...plan.cols] }
+    for (const join of s.joins) plan = this.join(plan, join, scope)
     const values = s.kind === 'update'
       ? s.set.map(({ column, value, pos }) => ({ column: table.columns[position(column, pos)], expr: only(scope.bind(value), 'SET'), pos }))
       : []
@@ -180,9 +215,14 @@ class Binder {
       if (values.findIndex((w) => w.column === v.column) < i) throw new SqlError(`${v.column.name} is set twice.`, v.pos)
       let expr: Expr
       ;[expr, plan] = this.place(v.expr, plan)
-      items.push({ id: `${owner}.${i}`, name: v.column.name, expr: storable(expr, v.column, show(v.expr), v.pos) })
+      this.rounds(expr.type, v.column)
+      items.push({ id: `${owner}.${i}`, name: v.column.name, expr: storable(adapt(expr, v.column.type), v.column, show(v.expr), v.pos) })
     }
     return node({ op: 'write', type: s.kind, table: table.name, input: node({ op: 'project', input: plan, items }), columns: values.map((v) => v.column.name) })
+  }
+
+  rounds(from: ColType, column: Table['columns'][number]) {
+    if (from === 'REAL' && column.type === 'INTEGER') this.warnings.push(`${column.name} holds whole numbers, so the new values are rounded.`)
   }
 
   select(select: Select, q: Pick<Query, 'orderBy' | 'limit' | 'offset'>, parent: Scope | null, commons: Commons): BoundQuery {
@@ -192,6 +232,7 @@ class Binder {
     let plan: Plan = select.from ? scope.add(select.from) : node({ op: 'single' })
     for (const join of select.joins) plan = this.join(plan, join, scope)
 
+    scope.later = new Set(select.items.flatMap((i) => (i.kind === 'expr' && i.alias ? [i.alias.toLowerCase()] : [])))
     if (select.where) plan = this.filter(plan, condition(scope.bind(only(select.where, 'WHERE')), 'WHERE'))
 
     // SELECT list, with * expanded
@@ -221,11 +262,12 @@ class Binder {
     })
 
     // GROUP BY and aggregates
+    if (groupBy.length) groupBy.push(...this.dependent(groupBy, [...items.map((i) => i.expr), ...(having ? [having] : []), ...orderBy.map((o) => o.expr)], scope))
     const aggregates = [...items.map((i) => i.expr), ...(having ? [having] : []), ...orderBy.map((o) => o.expr)].flatMap(findAggregates)
     if (groupBy.length || aggregates.length) {
       const owner = this.owner()
       const keys = [...new Map(groupBy.map((e) => [show(e), { id: e.kind === 'col' ? e.id : `${owner}.key.${show(e)}`, expr: e }])).values()]
-      const aggs: AggSpec[] = [...new Map(aggregates.map((a) => [show(a), { id: `${owner}.agg.${show(a)}`, text: show(a), fn: a.fn, arg: a.arg, distinct: a.distinct, separator: a.separator, order: a.order }])).values()]
+      const aggs: AggSpec[] = [...new Map(aggregates.map((a) => [show(a), { id: `${owner}.agg.${show(a)}`, text: show(a), fn: a.fn, arg: a.arg, distinct: a.distinct, separator: a.separator, fraction: a.fraction, order: a.order }])).values()]
       const keyIds = new Map(keys.map((k) => [show(k.expr), k.id]))
       for (const k of keys) [k.expr, plan] = this.place(k.expr, plan)
       for (const a of aggs) {
@@ -281,6 +323,25 @@ class Binder {
     }
     if (orderBy.length) plan = node({ op: 'sort', input: plan, keys: orderBy })
     return { plan: project(cut(plan, q)), output }
+  }
+
+  /** Columns that can only have one value for each group, because the group already names one row of their table by its primary key. */
+  dependent(groupBy: Expr[], used: Expr[], scope: Scope): Expr[] {
+    const grouped = new Set(groupBy.flatMap((e) => (e.kind === 'col' ? [e.id] : [])))
+    const settled = new Set(scope.sources.flatMap((s) => {
+      const key = this.catalog.tables.get(s.of)?.rules.keys.find((k) => k.primary)
+      return key && s.table && key.columns.every((c) => grouped.has(`${s.unique}.${c}`)) ? [s.unique] : []
+    }))
+    if (!settled.size) return []
+    const found = new Map<string, Expr>()
+    const visit = (e: Expr) => {
+      if (e.kind === 'agg') return
+      if (e.kind === 'col' && !grouped.has(e.id) && settled.has(ownerOf(e.id))) found.set(e.id, e)
+      if (e.kind === 'sub') for (const o of e.bound!.outer) visit(o.expr)
+      children(e).forEach(visit)
+    }
+    used.forEach(visit)
+    return [...found.values()]
   }
 
   join(plan: Plan, join: JoinClause, scope: Scope): Plan {
@@ -401,6 +462,8 @@ interface Source {
   /** What the alias stands for, for error messages. */
   of: string
   columns: { name: string; type: ColType }[]
+  /** True for a table itself, and not a subquery or a view. */
+  table?: boolean
 }
 
 class Scope {
@@ -408,6 +471,8 @@ class Scope {
   parent: Scope | null
   commons: Commons
   sources: Source[] = []
+  /** Names from the SELECT list that nothing can use yet, for a clearer message. */
+  later = new Set<string>()
   /** SELECT aliases, once they're known. */
   outputs = new Map<string, Expr>()
   /** While a subquery is being bound: the columns of this scope that it uses. */
@@ -430,7 +495,7 @@ class Scope {
 
   add(ref: TableRef): Plan {
     if (this.sources.some((t) => t.alias === ref.alias)) {
-      throw new SqlError(`Two tables are both called ${ref.alias}. Give one a different alias.`, ref.pos)
+      throw new SqlError(`Two tables are both called ${ref.alias}. Give each its own short name, such as ${ref.alias} a and ${ref.alias} b.`, ref.pos)
     }
     const unique = this.binder.uniqueAlias(plainName(ref.alias))
     const common = ref.table === null ? undefined : this.commons.get(ref.table)
@@ -442,16 +507,18 @@ class Scope {
       this.sources.push({ alias: ref.alias, unique, of: ref.table!, columns })
       return node({ op: 'working', key, name: ref.table!, cols: columns.map((c) => `${unique}.${c.name}`) })
     }
-    if (ref.query || common) {
-      const { plan, output } = ref.query
-        ? this.binder.query(ref.query, this.parent, this.commons)
+    const view = ref.table === null || common ? undefined : this.binder.catalog.view(ref.table)
+    const names = common?.columns ?? view?.columns ?? ref.columns
+    if (ref.query || common || view) {
+      const { plan, output } = ref.query ? this.binder.query(ref.query, this.parent, this.commons)
+        : view ? this.view(view, ref.pos)
         : this.binder.query(common!.query, null, common!.recursive ? new Map([...common!.visible, [ref.table!, common!]]) : common!.visible, common!.recursive ? { name: ref.table!, columns: common!.columns } : undefined)
-      if (common?.columns && common.columns.length !== output.length) {
-        throw new SqlError(`${ref.table} names ${common.columns.length} columns, but its SELECT has ${output.length}.`, ref.pos)
+      if (names && names.length !== output.length) {
+        throw new SqlError(`${ref.table ?? ref.alias} names ${names.length} columns, but its SELECT has ${output.length}.`, ref.pos)
       }
       const seen = new Map<string, number>()
       const columns = output.map((c, i) => {
-        const name = (common?.columns?.[i] ?? c.name).toLowerCase()
+        const name = (names?.[i] ?? c.name).toLowerCase()
         const repeat = seen.get(name) ?? 0
         seen.set(name, repeat + 1)
         return { name: repeat ? `${name}:${repeat}` : name, type: c.type }
@@ -464,10 +531,21 @@ class Scope {
 
     const table = this.binder.catalog.find(ref.table!)
     if (!table) {
-      throw new SqlError(`There's no table called ${ref.table}.${suggest(ref.table!, [...this.binder.catalog.tables.keys(), ...this.commons.keys()])}`, ref.pos)
+      if (/^(sqlite_(master|schema)|tables|columns|pg_tables)$/.test(ref.table!)) throw new SqlError('The tables here are listed further down the page, under Tables. SHOW TABLES names them too.', ref.pos)
+      throw unknown(`There's no table called ${ref.table}.`, ref.table!, [...this.binder.catalog.tables.keys(), ...this.binder.catalog.views.keys(), ...this.commons.keys()], ref.pos)
     }
-    this.sources.push({ alias: ref.alias === ref.table ? table.name : ref.alias, unique, of: table.name, columns: table.columns })
+    this.sources.push({ alias: ref.alias === ref.table ? table.name : ref.alias, unique, of: table.name, columns: table.columns, table: true })
     return node({ op: 'scan', table: table.name, alias: unique, cols: table.columns.map((c) => `${unique}.${c.name}`), filter: null })
+  }
+
+  /** A view runs its query as if it were written right here. */
+  view({ name, query }: View, pos: number): BoundQuery {
+    try {
+      return this.binder.query(query, null, new Map())
+    } catch (error) {
+      if (error instanceof SqlError) throw new SqlError(`The view ${name} doesn't work any more. ${error.message}`, pos)
+      throw error
+    }
   }
 
   star(alias: string | undefined, pos: number) {
@@ -500,7 +578,7 @@ class Scope {
       const owner = this.sources.find((t) => t.alias === e.table)
       if (!owner) return null
       const column = owner.columns.find((c) => c.name === e.name)
-      if (!column) throw new SqlError(`${owner.of} has no column called ${e.name}.${suggest(e.name, owner.columns.map((c) => c.name))}`, e.namePos)
+      if (!column) throw unknown(`${owner.of} has no column called ${e.name}.`, e.name, owner.columns.map((c) => c.name), e.namePos)
       return make(owner, column.type)
     }
     const owners = this.sources.filter((t) => t.columns.some((c) => c.name === e.name))
@@ -530,11 +608,21 @@ class Scope {
     const sources = scopes.flatMap((s) => s.sources)
     if (e.table) {
       const renamed = sources.find((t) => t.of === e.table)
-      const hint = renamed ? ` ${e.table} is called ${renamed.alias} here.` : suggest(e.table, sources.map((t) => t.alias))
-      throw new SqlError(`There's no table called ${e.table} in this query.${hint}`, e.pos)
+      if (renamed) throw new SqlError(`There's no table called ${e.table} in this query. ${e.table} is called ${renamed.alias} here.`, e.pos, written(renamed.alias))
+      const elsewhere = this.binder.catalog.find(e.table)
+      if (elsewhere) throw new SqlError(`${e.table} isn't in this query yet. Add it with JOIN ${e.table} ON ….`, e.pos)
+      throw unknown(`There's no table called ${e.table} in this query.`, e.table, sources.map((t) => t.alias), e.pos)
+    }
+    if (this.later.has(e.name)) {
+      throw new SqlError(`${e.name} is a name from the SELECT list, which is worked out after this. Repeat the calculation here, or put the query in FROM (…) and filter outside it.`, e.pos)
     }
     const known = [...sources.flatMap((t) => t.columns.map((c) => c.name)), ...this.outputs.keys()]
-    throw new SqlError(`No table here has a column called ${e.name}.${suggest(e.name, known)}`, e.pos)
+    const none = sources.length ? `No table here has a column called ${e.name}.` : `There's no column called ${e.name}, because this query has no FROM.`
+    // MySQL takes "Pune" as text. Everywhere else it's the name of a column, so say what to write.
+    if (e.quoted && !closest(e.name, known)) throw new SqlError(`${none} If you mean the text, put it in single quotes: '${e.quoted}'.`, e.pos, `'${e.quoted.replaceAll("'", "''")}'`)
+    const table = this.binder.catalog.find(e.name)
+    if (table && !closest(e.name, known)) throw new SqlError(`${none} ${table.name} is a table, so it goes after FROM or JOIN.`, e.pos)
+    throw unknown(none, e.name, known, e.pos)
   }
 
   subquery(e: Subquery): Expr {
@@ -551,6 +639,18 @@ class Scope {
     return { ...e, type, bound: { id: `${this.binder.owner()}.value`, plan, outer } }
   }
 
+  warn(e: Extract<Expr, { kind: 'bin' }>) {
+    const { warnings } = this.binder
+    const empty = (x: Expr) => x.kind === 'lit' && x.value === null
+    if (['=', '<>', '<', '<=', '>', '>='].includes(e.op) && (empty(e.left) || empty(e.right))) {
+      const other = empty(e.left) ? e.right : e.left
+      if (!empty(other)) warnings.push(`\`${show(e)}\` is never true, because NULL means unknown. Write \`${show(other)} IS ${e.op === '<>' ? 'NOT ' : ''}NULL\`.`)
+    }
+    if (e.op === '/' && e.left.type === 'INTEGER' && e.right.type === 'INTEGER') {
+      warnings.push(`\`${show(e)}\` divides two whole numbers, so the decimals are dropped: 7 / 2 is 3. Multiply by 1.0 first to keep them.`)
+    }
+  }
+
   /** Resolve names and work out the type of every part of an expression. */
   bind(raw: Expr): Expr {
     if (raw.kind === 'col') return this.column(raw)
@@ -561,24 +661,22 @@ class Scope {
       case 'win': return bindWindow(e)
       case 'neg': {
         if (!isNumber(e.arg.type)) throw new SqlError(`Can't negate ${show(e.arg)}, because it's ${article(e.arg.type)}.`)
-        if (e.arg.kind === 'lit' && e.arg.value !== null) return { ...e.arg, value: 0 - (e.arg.value as number) }
-        return { ...e, type: e.arg.type }
+        if (e.arg.kind === 'lit' && e.arg.value !== null) return { ...e.arg, value: 0 - (e.arg.value as number), type: asNumber(e.arg.type) }
+        return { ...e, type: asNumber(e.arg.type) }
       }
-      case 'bin': return bindBinary(e)
+      case 'bin': {
+        this.warn(e)
+        return bindBinary(e)
+      }
       case 'not': return { ...e, arg: condition(e.arg, 'NOT'), type: 'BOOLEAN' }
       case 'isnull': return { ...e, type: 'BOOLEAN' }
-      case 'in':
-        for (const item of e.list) comparable(e.arg, item)
-        return { ...e, type: 'BOOLEAN' }
-      case 'like':
-        for (const side of [e.arg, e.pattern]) {
-          if (side.type !== 'TEXT' && side.type !== 'NULL') throw new SqlError(`LIKE compares text, but ${show(side)} is ${article(side.type)}.`)
-        }
-        return { ...e, type: 'BOOLEAN' }
+      case 'in': return { ...e, list: e.list.map((item) => matching(e.arg, item, true)[1]), type: 'BOOLEAN' }
+      case 'like': return { ...e, arg: asText(e.arg), pattern: asText(e.pattern), type: 'BOOLEAN' }
       case 'case': {
         for (const w of e.whens) condition(w.when, 'WHEN')
-        const type = [...e.whens.map((w) => w.then), ...(e.otherwise ? [e.otherwise] : [])].map((x) => x.type).reduce((a, b) => common(a, b, 'CASE'))
-        return { ...e, type }
+        const results = alike([...e.whens.map((w) => w.then), ...(e.otherwise ? [e.otherwise] : [])])
+        const whens = e.whens.map((w, i) => ({ ...w, then: results[i] }))
+        return { ...e, whens, otherwise: e.otherwise && results.at(-1)!, type: results.map((x) => x.type).reduce((a, b) => common(a, b, 'CASE')) }
       }
       case 'cast': return e
       case 'agg': {
@@ -592,11 +690,14 @@ class Scope {
   }
 }
 
+const SPREAD = new Set(['STDDEV', 'STDDEV_POP', 'VARIANCE', 'VAR_POP', 'MEDIAN', 'PERCENTILE'])
+
 function aggregateType(fn: string, arg: Expr | null, pos?: number): ColType {
-  if ((fn === 'SUM' || fn === 'AVG') && !isNumber(arg!.type)) {
+  if ((fn === 'SUM' || fn === 'AVG' || SPREAD.has(fn)) && !isNumber(arg!.type)) {
     throw new SqlError(`${fn} needs numbers, but ${show(arg!)} is ${article(arg!.type)}.`, pos)
   }
-  return fn === 'COUNT' ? 'INTEGER' : fn === 'AVG' ? 'REAL' : fn === 'GROUP_CONCAT' ? 'TEXT' : arg!.type
+  if (fn === 'COUNT') return 'INTEGER'
+  return fn === 'AVG' || SPREAD.has(fn) ? 'REAL' : fn === 'GROUP_CONCAT' ? 'TEXT' : fn === 'SUM' ? asNumber(arg!.type) : arg!.type
 }
 
 const WINDOW_ARGS: Record<string, [number, number]> = { ROW_NUMBER: [0, 0], RANK: [0, 0], DENSE_RANK: [0, 0], NTILE: [1, 1], LAG: [1, 3], LEAD: [1, 3], FIRST_VALUE: [1, 1], LAST_VALUE: [1, 1], NTH_VALUE: [2, 2], PERCENT_RANK: [0, 0], CUME_DIST: [0, 0] }
@@ -613,7 +714,8 @@ function bindWindow(e: Extract<Expr, { kind: 'win' }>): Expr {
   if (frame?.unit === 'groups' && !e.order.length) throw new SqlError('GROUPS needs an ORDER BY inside OVER.', pos)
   const range = WINDOW_ARGS[fn]
   if (!range) {
-    if (!['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'GROUP_CONCAT'].includes(fn)) throw new SqlError(`${fn} can't be used with OVER.`, pos)
+    if ((fn === 'MEDIAN' || fn === 'PERCENTILE') && (e.order.length || frame)) throw new SqlError(`${fn} can't be kept up to date row by row. Leave out ORDER BY inside OVER.`, pos)
+    if (!['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'GROUP_CONCAT'].includes(fn) && !SPREAD.has(fn)) throw new SqlError(`${fn} can't be used with OVER.`, pos)
     return { ...e, args: fn === 'GROUP_CONCAT' ? [asText(args[0]), ...args.slice(1)] : args, type: aggregateType(fn, args[0] ?? null, pos) }
   }
   if (args.length < range[0] || args.length > range[1]) {
@@ -633,20 +735,25 @@ function bindBinary(e: Extract<Expr, { kind: 'bin' }>): Expr {
   switch (op) {
     case 'AND': case 'OR':
       return { ...e, left: condition(left, op), right: condition(right, op), type: 'BOOLEAN' }
-    case '=': case '<>': case '<': case '<=': case '>': case '>=': case 'IS': case 'IS NOT':
-      comparable(left, right, pos)
-      return { ...e, type: 'BOOLEAN' }
-    case '||':
-      for (const side of [left, right]) {
-        if (!['TEXT', 'INTEGER', 'NULL'].includes(side.type)) throw new SqlError(`|| joins text, but ${show(side)} is ${article(side.type)}.`, pos)
-      }
-      return { ...e, type: 'TEXT' }
+    case '=': case '<>': case '<': case '<=': case '>': case '>=': case 'IS': case 'IS NOT': {
+      const [l, r] = matching(left, right, op !== '<' && op !== '<=' && op !== '>' && op !== '>=', pos)
+      return { ...e, left: l, right: r, type: 'BOOLEAN' }
+    }
+    case '||': return { ...e, left: left.type === 'REAL' ? asText(left) : left, right: right.type === 'REAL' ? asText(right) : right, type: 'TEXT' }
     default: {
+      // PostgreSQL counts in days: CURRENT_DATE - 7, or one date minus another.
+      if ((op === '-' || op === '+') && isDate(left) && right.type === 'INTEGER') return bindFunction(addTime(left, right, { kind: 'lit', value: 'day', type: 'TEXT' }, op === '+' ? 1 : -1, pos) as Extract<Expr, { kind: 'func' }>)
+      if (op === '-' && isDate(left) && (isDate(right) || right.type === 'TEXT')) return bindFunction({ kind: 'func', name: 'DATEDIFF', args: [{ kind: 'lit', value: 'day', type: 'TEXT' }, right, left], type: 'INTEGER', pos })
       for (const side of [left, right]) {
-        if (!isNumber(side.type)) throw new SqlError(`${op} needs numbers, but ${show(side)} is ${article(side.type)}.`, pos)
+        if (isNumber(side.type)) continue
+        const texts = left.type === 'TEXT' && right.type === 'TEXT'
+        const hint = op === '+' && texts ? ' To join text, use ||.'
+          : op === '-' && texts ? ' To count the days between two dates, use DATEDIFF(later, earlier).'
+          : (op === '+' || op === '-') && side === left ? ` To move a date, write ${show(left)} ${op} INTERVAL 7 DAY.` : ''
+        throw new SqlError(`${op} needs numbers, but ${show(side)} is ${article(side.type)}.${hint}`, pos)
       }
-      const type = common(left.type, right.type, op)
-      if (op === '%' && type === 'REAL') throw new SqlError('% works on whole numbers only.', pos)
+      const type = asNumber(common(left.type, right.type, op))
+      if (op === '%' && type === 'REAL') return { kind: 'func', name: 'MOD', args: [left, right], type, pos }
       return { ...e, type }
     }
   }
@@ -655,38 +762,74 @@ function bindBinary(e: Extract<Expr, { kind: 'bin' }>): Expr {
 function bindFunction(e: Extract<Expr, { kind: 'func' }>): Expr {
   if (e.name === 'COALESCE' || e.name === 'MIN' || e.name === 'MAX') {
     if (e.args.length < 2) throw new SqlError(`${e.name} needs at least two values.`, e.pos)
-    return { ...e, type: e.args.map((a) => a.type).reduce((a, b) => common(a, b, e.name)) }
+    const args = e.name === 'COALESCE' ? alike(e.args) : e.args
+    return { ...e, args, type: args.map((a) => a.type).reduce((a, b) => common(a, b, e.name)) }
   }
   const fn = Object.hasOwn(FUNCTIONS, e.name) ? FUNCTIONS[e.name] : undefined
   if (!fn) {
-    const known = [...Object.keys(FUNCTIONS), 'COALESCE', 'IFNULL', 'NULLIF', 'IIF', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'TOTAL', 'GROUP_CONCAT', ...Object.keys(WINDOW_ARGS)]
-    throw new SqlError(`There's no function called ${e.name}.${suggest(e.name, known) || ` Available: ${known.join(', ')}.`}`, e.pos)
+    const known = [...Object.keys(FUNCTIONS), 'COALESCE', 'IFNULL', 'NULLIF', 'IIF', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'TOTAL', 'GROUP_CONCAT', 'MEDIAN', 'STDDEV', 'VARIANCE', ...Object.keys(WINDOW_ARGS)]
+    const instead = missing(e.name)
+    if (instead) throw new SqlError(instead, e.pos)
+    throw unknown(`There's no function called ${e.name}.`, e.name, known, e.pos)
   }
   const required = fn.args.filter((a) => !a.endsWith('?')).length
-  if (e.args.length < required || e.args.length > fn.args.length) {
-    throw new SqlError(`${e.name} takes ${required === fn.args.length ? required : `${required} or ${fn.args.length}`} value${fn.args.length === 1 ? '' : 's'}, not ${e.args.length}.`, e.pos)
+  const most = fn.args.at(-1)?.endsWith('*') ? Infinity : fn.args.length
+  if (e.args.length < required || e.args.length > most) {
+    const range = required === most ? `${required}` : most === Infinity ? `at least ${required}` : `${required} ${most - required > 1 ? 'to' : 'or'} ${most}`
+    throw new SqlError(`${e.name} takes ${range} value${range === '1' ? '' : 's'}, not ${e.args.length}.`, e.pos)
   }
-  e.args.forEach((arg, i) => {
-    const want = fn.args[i].replace('?', '')
-    const ok = arg.type === 'NULL' || (want === 'number' ? isNumber(arg.type) : arg.type === want)
-    if (!ok) throw new SqlError(`${e.name} needs ${want === 'number' ? 'a number' : article(want as ColType)} here, but ${show(arg)} is ${article(arg.type)}.`, e.pos)
+  const args = e.args.map((arg, i) => {
+    const want = (fn.args[i] ?? fn.args.at(-1)!).replace(/[?*]$/, '')
+    if (want === 'TEXT') return asText(arg)
+    if (arg.type === 'NULL' || (want === 'number' ? isNumber(arg.type) : arg.type === want)) return arg
+    throw new SqlError(`${e.name} needs ${want === 'number' ? 'a number' : article(want as ColType)} here, but ${show(arg)} is ${article(arg.type)}.`, e.pos)
   })
-  return { ...e, type: fn.type === 'same' ? e.args[0].type : fn.type }
+  return { ...e, args, type: fn.type === 'same' ? asNumber(args[0].type) : fn.type }
 }
+
+/** Something that's known to be a date, and not just text that looks like one. */
+const isDate = (e: Expr) => e.kind === 'func' && ['DATE', 'DATETIME', 'DATE_ADD', 'DATE_TRUNC', 'LAST_DAY'].includes(e.name)
+
+const asNumber = (t: ColType): ColType => (t === 'BOOLEAN' ? 'INTEGER' : t)
 
 function common(a: ColType, b: ColType, where: string): ColType {
   if (a === b || b === 'NULL') return a
   if (a === 'NULL') return b
   if (isCondition(a) && isCondition(b)) return 'INTEGER' // TRUE is 1 and FALSE is 0
   if (a !== 'TEXT' && b !== 'TEXT') return 'REAL'
-  throw new SqlError(`${where} mixes ${a} and ${b}. Every value has to be the same type.`)
+  throw new SqlError(`${where} mixes ${a} and ${b}. Every value has to be the same type, so turn the numbers into text with CAST(… AS TEXT).`)
+}
+
+/** When some results are text and others are numbers, as in COALESCE(rider_id, 'none'), they all become text. */
+const alike = (results: Expr[]) => (results.some((r) => r.type === 'TEXT') ? results.map(asText) : results)
+
+/** A value written in quotes, such as '5', counts as the number it spells when a number is needed. */
+function adapt(e: Expr, to: ColType): Expr {
+  if (e.kind !== 'lit' || typeof e.value !== 'string' || to === 'TEXT' || to === 'NULL') return e
+  if (/^\s*[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?\s*$/.test(e.value)) {
+    const n = Number(e.value)
+    return { ...e, value: n, type: Number.isInteger(n) && to !== 'REAL' ? 'INTEGER' : 'REAL' }
+  }
+  return /^(t|true|f|false)$/i.test(e.value) ? { ...e, value: /^t/i.test(e.value) ? 1 : 0, type: 'BOOLEAN' } : e
+}
+
+/** Two values that are about to be compared, as the same kind of thing. `exact` means only equality matters. */
+function matching(left: Expr, right: Expr, exact: boolean, pos?: number): [Expr, Expr] {
+  let [l, r] = [adapt(left, right.type), adapt(right, left.type)]
+  // A code such as 0042 is kept as text, and = 42 in any database compares it as text too.
+  if (exact && l.type === 'TEXT' && r.kind === 'lit' && r.type === 'INTEGER') r = { ...r, value: String(r.value), type: 'TEXT' }
+  if (exact && r.type === 'TEXT' && l.kind === 'lit' && l.type === 'INTEGER') l = { ...l, value: String(l.value), type: 'TEXT' }
+  comparable(l, r, pos)
+  return [l, r]
 }
 
 function comparable(left: Expr, right: Expr, pos?: number) {
   const family = (t: ColType) => (t === 'TEXT' ? 'text' : t === 'NULL' ? null : 'number')
   const [a, b] = [family(left.type), family(right.type)]
   if (a && b && a !== b) {
-    throw new SqlError(`Can't compare ${show(left)} (${left.type}) with ${show(right)} (${right.type}).`, pos ?? null)
+    const text = a === 'text' ? left : right
+    const hint = text.kind === 'lit' ? '' : ` If ${show(text)} holds numbers, write CAST(${show(text)} AS REAL).`
+    throw new SqlError(`Can't compare ${show(left)} (${left.type}) with ${show(right)} (${right.type}).${hint}`, pos ?? null)
   }
 }
 
@@ -697,7 +840,7 @@ function condition(e: Expr, where: string): Expr {
 
 const subqueriesIn = (e: Expr): Subquery[] => [...(e.kind === 'sub' ? [e] : []), ...children(e).flatMap(subqueriesIn)]
 const hasSubquery = (e: Expr) => some(e, (x) => x.kind === 'sub')
-const asText = (e: Expr): Expr => (e.type === 'TEXT' ? e : { kind: 'cast', arg: e, type: 'TEXT' })
+const asText = (e: Expr): Expr => (e.type === 'TEXT' || e.type === 'NULL' ? e : { kind: 'cast', arg: e, type: 'TEXT' })
 
 function noSubquery(e: Expr, where: string): Expr {
   if (hasSubquery(e)) throw new SqlError(`Subqueries aren't supported in the ORDER BY of ${where}.`)
@@ -721,7 +864,10 @@ function mentions(body: Select | Values, name: string): boolean {
 
 /** Checks that a value fits the column it's going into. */
 function storable(e: Expr, column: Table['columns'][number], label: string, pos: number): Expr {
-  const fits = e.type === 'NULL' || e.type === column.type || (column.type === 'REAL' && isNumber(e.type)) || (column.type !== 'TEXT' && e.type === 'BOOLEAN')
+  if (column.type === 'TEXT') return asText(e)
+  // The way PostgreSQL and MySQL do it
+  if (column.type === 'INTEGER' && e.type === 'REAL') return { kind: 'cast', arg: { kind: 'func', name: 'ROUND', args: [e], type: 'REAL' }, type: 'INTEGER' }
+  const fits = e.type === 'NULL' || e.type === column.type || (column.type === 'REAL' && isNumber(e.type)) || e.type === 'BOOLEAN'
   if (!fits) throw new SqlError(`${column.name} holds ${column.type}, but ${label} is ${article(e.type)}. Use CAST if you mean it.`, pos)
   return e
 }
@@ -749,24 +895,8 @@ function noWindows(e: Expr, clause: string): Expr {
   return e
 }
 
-/** Names a likely alternative: one with nearly the same spelling, or one that starts with what was typed. */
-function suggest(wrong: string, options: string[]) {
-  const best = options
-    .map((o) => [o, editDistance(wrong.toLowerCase(), o.toLowerCase())] as const)
-    .sort((a, b) => a[1] - b[1])[0]
-  const longer = wrong.length > 2 && options.find((o) => o.toLowerCase().startsWith(wrong.toLowerCase()))
-  if (longer) return ` Did you mean ${longer}?`
-  return best && best[1] <= Math.max(1, Math.floor(wrong.length / 3)) ? ` Did you mean ${best[0]}?` : ''
-}
-
-function editDistance(a: string, b: string) {
-  let prev = Array.from({ length: b.length + 1 }, (_, i) => i)
-  for (let i = 1; i <= a.length; i++) {
-    const row = [i]
-    for (let j = 1; j <= b.length; j++) {
-      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
-    }
-    prev = row
-  }
-  return prev[b.length]
+/** An error about a name that doesn't exist, with the one that's probably meant. */
+function unknown(message: string, wrong: string, options: string[], pos: number | null = null) {
+  const like = closest(wrong, options)
+  return new SqlError(like ? `${message} Did you mean ${like}?` : message, pos, like && written(like))
 }

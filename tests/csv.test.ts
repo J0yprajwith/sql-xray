@@ -18,7 +18,7 @@ test('column types come from the values, and codes with leading zeros stay text'
 test('files that make no sense are turned away with a reason', () => {
   assert.throws(() => readCsv(''), /empty/)
   assert.throws(() => readCsv('a,b'), /no rows/)
-  assert.throws(() => readCsv('a,b\n1,2\n3'), /Row 2 has 1 fields, but there are 2 columns/)
+  assert.throws(() => readCsv('a,b\n1,2,3\n3,4,5\n6,7,8'), /more values than the 2 columns/)
 })
 
 test('a loaded file can be queried like any other table', () => {

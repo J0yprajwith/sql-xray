@@ -75,6 +75,8 @@ export function bank(seed = 21): Database {
     ],
     indexes: ['branches.id', 'customers.id', 'accounts.id', 'accounts.customer_id', 'transactions.id', 'loans.id'].map((i) => ({ table: i.split('.')[0], column: i.split('.')[1] })),
     links: [['accounts', 'customer_id', 'customers'], ['accounts', 'branch_id', 'branches'], ['transactions', 'account_id', 'accounts'], ['loans', 'customer_id', 'customers']].map(([t, c, to]) => ({ table: t, column: c, toTable: to, toColumn: 'id' })),
+    keys: ['branches', 'customers', 'accounts', 'transactions', 'loans'].map((table) => ({ table, columns: ['id'] })),
+    views: [],
     labels: {},
     notes: [],
   }

@@ -8,6 +8,8 @@ export interface AggSpec {
   fn: AggFn
   arg: Expr | null
   distinct: boolean
+  /** For PERCENTILE, from 0 to 1 */
+  fraction?: number
   /** For GROUP_CONCAT */
   separator?: string
   order?: SortKey[]

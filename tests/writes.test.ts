@@ -8,6 +8,7 @@ import type { Catalog, Change } from '../src/engine/catalog.ts'
 import { execute } from '../src/engine/executor.ts'
 import { SqlError, analyze, query, run } from '../src/engine/index.ts'
 import { optimize } from '../src/engine/optimizer.ts'
+import { hold } from '../src/engine/rules.ts'
 import { parseStatement } from '../src/engine/parser.ts'
 
 const text = (row: Row) => row.map((v) => (typeof v === 'number' ? (v + 0).toPrecision(9) : String(v))).join('|')
@@ -43,12 +44,15 @@ test(`${COUNT} random changes leave the same rows as SQLite, and every index in 
 
   let db!: Catalog
   let sqlite!: DatabaseSync
+  let keyed = false
   const reset = () => {
+    keyed = chance(0.5)
     const data = generate(int(1, 1000), { customers: 40, restaurants: 14, riders: 8, orders: 120 })
     db = tiffin(everyColumn.filter(() => chance(0.5)), data)
     sqlite = new DatabaseSync(':memory:')
     for (const [table, rows] of Object.entries(data)) {
-      sqlite.exec(`CREATE TABLE ${table} (${COLUMNS[table].map((c) => `${c.name} ${c.type}`).join(', ')})`)
+      sqlite.exec(`CREATE TABLE ${table} (${COLUMNS[table].map((c) => `${c.name} ${c.type}${keyed && c.name === 'id' ? ' PRIMARY KEY' : ''}`).join(', ')})`)
+      if (!keyed) db.tables.get(table)!.rules = { keys: [], checks: [] }
       const insert = sqlite.prepare(`INSERT INTO ${table} VALUES (${COLUMNS[table].map(() => '?').join(', ')})`)
       for (const row of rows) insert.run(...row)
     }
@@ -78,6 +82,7 @@ test(`${COUNT} random changes leave the same rows as SQLite, and every index in 
   }
 
   let changed = 0
+  let turned = 0
   for (let i = 0; i < COUNT; i++) {
     if (i % 25 === 0) reset()
     const sql = statement()
@@ -90,9 +95,27 @@ test(`${COUNT} random changes leave the same rows as SQLite, and every index in 
       if (change) assert.deepEqual(wants(run), wants(change), `${explain}\nafter ${step.id}`)
       change = run
     }
-    db.commit(change!)
-    sqlite.exec(sql)
-    changed += change!.rows.length
+    // Both have to turn down the same changes, because of a primary key, and leave everything as it was.
+    let held: Change | null = null
+    let refused = false
+    try {
+      held = hold(change!, db)
+    } catch (error) {
+      if (!(error instanceof SqlError)) throw error
+    }
+    try {
+      sqlite.exec(sql)
+    } catch {
+      refused = true
+    }
+    if (refused && held && sql.includes('id = id + 1')) { // SQLite checks after every row, so it can trip over a row that was about to move
+      reset()
+      continue
+    }
+    assert.equal(!held, refused, explain)
+    if (!held) turned++
+    else db.commit(held)
+    changed += held?.rows.length ?? 0
     for (const table of ['orders', 'customers']) {
       const statement = sqlite.prepare(`SELECT * FROM ${table}`)
       statement.setReturnArrays(true)
@@ -100,7 +123,7 @@ test(`${COUNT} random changes leave the same rows as SQLite, and every index in 
     }
     checkIndexes(db)
   }
-  console.log(`  ${COUNT} statements, ${changed} rows changed`)
+  console.log(`  ${COUNT} statements, ${changed} rows changed, ${turned} turned down by a key`)
 })
 
 test('looking at a change does not make it', () => {
@@ -135,7 +158,8 @@ test('tables can be made, filled, indexed and dropped', () => {
   assert.throws(() => query('SELECT * FROM notes', db), /no table called notes/)
   for (const [sql, message] of [
     ['CREATE TABLE orders (id INTEGER)', /already a table called orders/],
-    ['CREATE TABLE t (id INTEGER PRIMARY KEY)', /Constraints such as PRIMARY aren't supported/],
+    ['CREATE TABLE t (id INTEGER, id TEXT)', /two columns called id/],
+    ["INSERT INTO riders VALUES (3, 'a', 'b', 'c')", /two rows with id = 3, because it's the primary key/],
     ["INSERT INTO riders VALUES (1, 'a')", /riders has 4 columns, but each new row has 2 values/],
     ["UPDATE orders SET amount = 'lots'", /amount holds INTEGER, but 'lots' is a TEXT/],
     ['UPDATE orders SET amont = 1', /Did you mean amount\?/],

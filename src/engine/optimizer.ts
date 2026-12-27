@@ -1,7 +1,8 @@
 import type { Expr } from './ast.ts'
 import type { Catalog } from './catalog.ts'
 import { Estimator, columnVsConstant } from './estimate.ts'
-import { FALSE, FUNCTIONS, TRUE, columnsOf, compile, joinAnd, mapChildren, show, some, splitAnd, substitute, tablesOf } from './expr.ts'
+import { FALSE, TRUE, columnsOf, compile, joinAnd, mapChildren, show, some, splitAnd, substitute, tablesOf } from './expr.ts'
+import { FUNCTIONS } from './functions.ts'
 import { flattenSubqueries } from './flatten.ts'
 import { ROW, aliasesOf, mapExprs, mapInputs, node, schema, walk } from './plan.ts'
 import type { Bound, IndexRange, IndexScan, IndexUnion, Join, Limit, Lookup, Plan, Scan, Sort, SortKey } from './plan.ts'
@@ -717,7 +718,7 @@ function skipSorts(plan: Plan, ctx: Context): Plan {
     const options = inputs.flatMap((input): Plan[] => (input ? [p.op === 'limit' ? node({ ...p, input }) : input] : []))
     if (sort && options.length) {
       const next = options.reduce((a, b) => (ctx.est.total(b) < ctx.est.total(a) ? b : a))
-      const heap = p.op === 'limit' && ctx.enabled('topN') ? topN(p, sort) : p
+      const heap = p.op === 'limit' && p.limit < Number.MAX_SAFE_INTEGER && ctx.enabled('topN') ? topN(p, sort) : p
       if (ctx.est.total(next) < Math.min(ctx.est.total(p), ctx.est.total(heap))) {
         const { expr, desc } = sort.keys[0]
         if (order(sort.input).join() !== order(next).join()) ctx.note(`The joins now start from ${order(next)[0]}, so its order carries through to the end.`)

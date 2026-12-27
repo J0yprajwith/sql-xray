@@ -35,10 +35,13 @@ export function title(p: Plan): string {
     case 'distinct': return 'Remove duplicates'
     case 'sort': return 'Sort'
     case 'topN': return `Keep top ${p.limit + p.offset}`
-    case 'limit': return `Stop after ${p.limit + p.offset}`
+    case 'limit': return endless(p) ? `Skip ${p.offset}` : `Stop after ${p.limit + p.offset}`
     case 'empty': return 'Nothing to read'
   }
 }
+
+/** OFFSET without LIMIT has no end. */
+const endless = (p: { limit: number }) => p.limit === Number.MAX_SAFE_INTEGER
 
 /** What databases call this operator, when that isn't already its title. */
 export function term(p: Plan): string | null {
@@ -81,7 +84,7 @@ export function detail(p: Plan): string {
     case 'project': return p.items.map((i) => (i.name === ROW ? 'row number' : i.name)).join(', ')
     case 'distinct': return 'on every column'
     case 'sort': case 'topN': return showOrder(p.keys)
-    case 'limit': return p.offset ? `skip ${p.offset}, then take ${p.limit}` : ''
+    case 'limit': return !p.offset ? '' : endless(p) ? 'and keep the rest' : `skip ${p.offset}, then take ${p.limit}`
     case 'empty': return 'no row can match'
   }
 }
@@ -131,7 +134,7 @@ export function explain(p: Plan): string {
     case 'distinct': return 'Remembers every row it has let through and drops repeats.'
     case 'sort': return 'Has to see every row before it can hand on the first one. The work is the number of comparisons made.'
     case 'topN': return `Keeps the best ${p.limit + p.offset} rows seen so far. Most new rows lose to the worst one kept, which takes a single comparison.`
-    case 'limit': return 'Stops asking for rows once it has enough, which stops everything below it too.'
+    case 'limit': return endless(p) ? 'Drops the first rows and hands on all the others.' : 'Stops asking for rows once it has enough, which stops everything below it too.'
     case 'empty': return 'The condition can never be true, so no table is read at all.'
   }
 }

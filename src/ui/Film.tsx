@@ -45,7 +45,7 @@ export function Film({ step, before, place, children }: Props) {
   const selected = nodes.find((n) => n.key === picked) ?? hottest
 
   return (
-    <section className="film" aria-label="Query plan">
+    <section className="film" id="plan" role="tabpanel" aria-label={`Query plan, ${step.title}`}>
       <div className="reading">
         <h2>{step.title} <small>{place}</small></h2>
         <p>{step.why}</p>

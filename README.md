@@ -15,16 +15,18 @@ After every optimization step the plan is **actually run**, so the numbers you s
 ## What you can do
 
 - **Start from a question.** There are two sample databases, a food delivery company and a bank. Short questions come first, from finding one order to joining and grouping, and each says in plain English what the SQL does
-- **Look inside any table**, or write your own query
+- **Look inside any table**, or write your own query. The syntax of SQLite, PostgreSQL, MySQL and SQL Server all works for the common things
+- **Run a whole script**, with several statements and a `;` after each
 - **Step through the optimizer** and see what each rule changed, why that was safe, and what it saved
 - **Click any box in the plan** to see what it does in plain words, what databases call it, and how its real row count compares with the optimizer's estimate
 - **Add or drop an index** by tapping a column, and see the plan change
 - **Change the data** with `INSERT`, `UPDATE` and `DELETE`, and see why every extra index makes writing slower
-- **Open your own database:** a SQLite file, an export from PostgreSQL, MySQL, MariaDB or SQL Server, or a set of CSV files. It's read in the browser and isn't sent anywhere
+- **Open your own database:** a SQLite file, an export from PostgreSQL, MySQL, MariaDB or SQL Server, an Excel workbook, CSV, JSON, or a zip of those. It's read in the browser and isn't sent anywhere
 - **Get starter questions for it.** The page works out how your tables are linked and writes questions that fit them
 - **Get index advice.** The engine tries every index that could help your query and reports the ones that cut the work
 - **Switch an optimization off** to find out what it was worth
-- **Make mistakes.** Errors say what's wrong and where: `customers has no column called nme. Did you mean name?`
+- **Make mistakes.** Errors say what's wrong and where, and one tap makes the correction: `customers has no column called nme. Did you mean name?`
+- **Keep your work.** Copy an answer or download it as CSV, share a link to a query, and find your latest queries in the list
 
 ## Run it
 
@@ -87,7 +89,7 @@ The details are easy to get wrong, so they get the most tests:
 
 ### Changing data
 
-`INSERT`, `UPDATE` and `DELETE` are planned and optimized like any query. While you step through the plan nothing changes, because each step only works out what it *would* do. The change is made once, when you press Run query. Every index is then updated entry by entry, and nodes of the B+ tree split, borrow and merge as they fill up and empty.
+`INSERT`, `UPDATE` and `DELETE` are planned and optimized like any query. While you step through the plan nothing changes, because each step only works out what it *would* do. The change is made once, when you press Run query, and only if it keeps to the table's `PRIMARY KEY`, `UNIQUE`, `NOT NULL` and `CHECK` rules. Every index is then updated entry by entry, and nodes of the B+ tree split, borrow and merge as they fill up and empty.
 
 ### How work is counted
 
@@ -114,11 +116,13 @@ This is a model of an in-memory engine. A real database also has disk pages, cac
 The readers are written from scratch too, like the rest:
 
 - **SQLite files** are read byte by byte: pages, B-trees, records, overflow chains, `WITHOUT ROWID` tables and all three text encodings.
-- **SQL exports** go through a reader that understands `pg_dump`, `mysqldump`, `sqlite3 .dump` and SQL Server scripts. It reads the statements that make and fill tables, and steps over functions, triggers and settings.
+- **SQL exports** go through a reader that understands `pg_dump`, `mysqldump`, `sqlite3 .dump` and SQL Server scripts. It reads the statements that make and fill tables, hands `UPDATE`, `DELETE`, `ALTER TABLE` and `INSERT … SELECT` to the engine, loads the views, and steps over functions, triggers and settings.
+- **Excel workbooks** are unzipped and each sheet becomes a table. Dates are recognised by their number format, and a title above the table is left out.
+- **CSV files** are often untidy, so amounts such as `₹1,23,456.50` become numbers and dates such as `18/03/2025` become `2025-03-18`, but only when every value in the column agrees. Short rows, stray commas and missing column names are dealt with. The page lists everything it changed.
 - **Names** such as `Order Details` become `order_details`, so they work without quotes. The old way of writing them still works in `"quotes"`, `` `backticks` `` and `[brackets]`.
 - **Links between tables** come from the foreign keys in the file. If there are none, a column like `customer_id` is matched to `customers.id`, but only when at least 90% of the values it checks are really there.
 
-A page can't connect to a running database server, so it needs a file. It keeps up to 50,000 rows of each table and says so when it leaves some out.
+A page can't connect to a running database server, so it needs a file. It keeps up to 50,000 rows of each table and says so when it leaves some out. It also says which statements and views it couldn't use.
 
 | Database | How to make the file |
 |---|---|
@@ -126,7 +130,8 @@ A page can't connect to a running database server, so it needs a file. It keeps 
 | PostgreSQL | `pg_dump -f mydb.sql mydb` |
 | MySQL, MariaDB | `mysqldump --result-file=mydb.sql mydb` |
 | SQL Server | In Management Studio: Tasks, Generate Scripts, then *Schema and data* |
-| Excel and others | Save each sheet as CSV and open them together |
+| Excel | Open the `.xlsx` file itself |
+| Others | Save each table as CSV and open them together |
 
 ## Results
 
@@ -176,7 +181,9 @@ npm test
 
 `npm test` checks 1,500 random queries. A longer run of 20,000 queries, which came to 80,970 plans, found no mismatches. (It skipped 84 unoptimized plans that would have taken too long.)
 
-Changes to data get the same treatment. 1,200 random inserts, updates and deletes run in both engines, and after each one the tables have to be identical and every index has to match its table.
+Changes to data get the same treatment. 1,200 random inserts, updates and deletes run in both engines, half of them on tables with primary keys. Both have to turn down the same ones, and after each the tables have to be identical and every index has to match its table.
+
+Functions that SQLite doesn't have, such as `DATE_TRUNC` and `DATE_FORMAT`, were compared with real servers: about 1,300 expressions in PostgreSQL 16 and MariaDB 10.11. A selection of them, with the answers those servers gave, is part of the tests.
 
 The file readers are checked against the real thing. SQLite makes more than 60 files full of random values, and every row has to read back the same. The PostgreSQL and MariaDB exports in `tests/files` came from real servers and hold names and values picked to cause trouble. The SQL Server script is a short one written by hand, so that format is tested the least. 400 damaged files have to be turned away, without a crash or an endless loop. Every question the page writes for a database also runs in SQLite, and the answers have to match.
 
@@ -192,31 +199,40 @@ FUZZ=10000 SEED=5 npm test
 $env:FUZZ=10000; $env:SEED=5; npm test
 ```
 
-The tests are tested too. `npm run plant-bugs` puts 46 bugs into copies of the engine, one at a time, such as a hash join that matches NULL with NULL. The suite catches all 46.
+The tests are tested too. `npm run plant-bugs` puts 57 bugs into copies of the project, one at a time, such as a hash join that matches NULL with NULL. The suite catches all 57.
 
 ## What it supports
 
-- **Queries:** `SELECT`, `DISTINCT`, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` with `NULLS FIRST` and `LAST`, `LIMIT`, `OFFSET`, `VALUES`
+- **Queries:** `SELECT`, `DISTINCT`, `WHERE`, `GROUP BY` with `ROLLUP`, `CUBE` and `GROUPING SETS`, `HAVING`, `ORDER BY` with `NULLS FIRST` and `LAST`, `LIMIT`, `OFFSET`, `TOP`, `FETCH FIRST`, `VALUES`
 - **Joins:** `JOIN`, `LEFT`, `RIGHT`, `FULL`, `CROSS` and `NATURAL JOIN`, with `ON` or `USING`
 - **Subqueries:** as a value, in `FROM`, in `ON`, and with `IN` and `EXISTS`, nested and correlated
 - **`WITH` and `WITH RECURSIVE`**
 - **Combining results:** `UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`
-- **Aggregates:** `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `TOTAL` and `GROUP_CONCAT`, with `DISTINCT` and `FILTER`
+- **Aggregates:** `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP_CONCAT` or `STRING_AGG`, `STDDEV`, `VARIANCE`, `MEDIAN` and `PERCENTILE_CONT`, with `DISTINCT` and `FILTER`
 - **Window functions:** `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` and every aggregate, with `ROWS`, `RANGE` and `GROUPS` frames and named windows
-- **Expressions:** `CASE`, `CAST`, `IN`, `BETWEEN`, `LIKE … ESCAPE`, `IS`, `IS DISTINCT FROM`, and functions for text, numbers and dates, such as `SUBSTR`, `REPLACE`, `INSTR`, `ROUND`, `COALESCE`, `IIF`, `DATE` and `STRFTIME`
-- **Changing data:** `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, `CREATE TABLE … AS`, `CREATE INDEX` and `DROP`
+- **Expressions:** `CASE`, `CAST`, `IN`, `BETWEEN`, `LIKE … ESCAPE`, `ILIKE`, `REGEXP`, `IS DISTINCT FROM`, `(a, b) IN (…)`, `= ANY (…)`, `::` casts, `INTERVAL`, and more than 100 function names for text, numbers and dates, as those databases spell them
+- **Changing data:** `INSERT`, `UPDATE` and `DELETE`, also with a second table, `TRUNCATE`, `CREATE TABLE` with keys, defaults and checks, `CREATE TABLE … AS`, `ALTER TABLE`, `CREATE VIEW`, `CREATE INDEX` and `DROP`
 
-It follows SQLite's rules for NULLs, integer division, dates and case-insensitive `LIKE`. It's stricter than SQLite about types: comparing text with a number is an error here, not a guess.
+It follows SQLite's rules for NULLs, integer division, dates and case-insensitive `LIKE`. It's stricter than SQLite about types: comparing a column of text with a number is an error here, not a guess. Weeks are counted the ISO 8601 way, which isn't what `WEEK()` does in MySQL.
 
-SQL is a very large language, and this is not all of it. There are no constraints, transactions, views or triggers, and an index covers one column. A few rarely used forms aren't supported either, such as `RETURNING`, `UPDATE … FROM` and `EXCLUDE` in a window frame. Each of them gets a clear error message instead of a wrong answer.
+SQL is a very large language, and this is not all of it. These are left out:
+
+- Transactions, triggers, stored procedures and variables
+- Foreign keys are read but not enforced, the way SQLite does it by default
+- An index covers one column, and an index on several uses the first
+- Whole numbers past 9,007,199,254,740,991, which JavaScript can't hold exactly
+- `RANDOM()`, because each plan would get a different answer and they couldn't be compared
+- `DISTINCT ON`, `LATERAL`, `QUALIFY`, `PIVOT`, `MERGE`, `ON CONFLICT`, `RETURNING` and arrays
+
+The common ones among these get a message that says what to write instead.
 
 ## Where things are
 
 ```
-src/engine/   the database: lexer, parser, binder, btree, catalog, estimate, optimizer, flatten, executor, window, dates
-src/data/     the sample data (a made-up food delivery company and bank), example queries, and the readers for SQLite files, SQL exports and CSV
+src/engine/   the database: lexer, parser, dialect, binder, btree, catalog, rules, estimate, optimizer, flatten, executor, window, functions, dates
+src/data/     the sample data (a made-up food delivery company and bank), example queries, and the readers for SQLite, SQL, Excel, CSV and JSON files
 src/ui/       the page, in React. The engine runs in a web worker, so slow plans don't freeze it
-tests/        SQLite comparison for queries and changes, B+ tree checks, optimizer, file reader and error message tests
+tests/        SQLite comparison for queries and changes, B+ tree checks, optimizer, dialect, table rule, file reader and error message tests
 scripts/      the terminal version of the page, and the bug planter
 ```
 

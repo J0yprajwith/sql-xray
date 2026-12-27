@@ -55,6 +55,10 @@ export const COLUMNS: Record<string, Column[]> = {
 /** How many rows `generate()` makes with its default settings, for pages that don't want to generate them. */
 export const ROW_COUNTS: Record<string, number> = { customers: 500, restaurants: 80, riders: 60, orders: 2400, order_items: 4761 }
 
+/** Which column points to which other table's id. */
+export const LINKS = [['orders', 'customer_id', 'customers'], ['orders', 'restaurant_id', 'restaurants'], ['orders', 'rider_id', 'riders'], ['order_items', 'order_id', 'orders']]
+  .map(([table, column, toTable]) => ({ table, column, toTable, toColumn: 'id' }))
+
 export const DEFAULT_INDEXES = [
   { table: 'customers', column: 'id' }, { table: 'restaurants', column: 'id' }, { table: 'riders', column: 'id' },
   { table: 'orders', column: 'id' }, { table: 'orders', column: 'placed_on' },
@@ -115,7 +119,7 @@ export function generate(seed = 7, sizes: Sizes = { customers: 500, restaurants:
 
 export function tiffin(indexes = DEFAULT_INDEXES, data = generate()): Catalog {
   const catalog = new Catalog()
-  for (const [name, rows] of Object.entries(data)) catalog.addTable(name, COLUMNS[name], rows)
+  for (const [name, rows] of Object.entries(data)) catalog.addTable(name, COLUMNS[name].map((c) => (c.name === 'id' ? { ...c, auto: true } : c)), rows, { keys: [{ columns: ['id'], primary: true }] })
   for (const { table, column } of indexes) catalog.createIndex(table, column)
   return catalog
 }

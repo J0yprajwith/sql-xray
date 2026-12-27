@@ -1,6 +1,6 @@
 import type { Value } from '../engine/ast.ts'
 import { splitCsv } from './csv.ts'
-import { Collector, OpenError } from './database.ts'
+import { Collector, OpenError, workOut } from './database.ts'
 import type { Declared, RawTable } from './database.ts'
 
 const NAME = /[\p{L}_][\p{L}\p{M}\p{N}_$]*/uy
@@ -235,7 +235,8 @@ export class Script {
       const start = this.i
       const word = this.word()
       const next = this.text[this.i]
-      if (next === "'") {
+      if (/^(DATE|TIME|TIMESTAMP|TIMESTAMPTZ)$/.test(word) && /^\s*'/.test(this.text.slice(this.i, this.i + 9))) out = this.literal() // DATE '2026-03-15'
+      else if (next === "'") {
         this.i++
         const body = this.quoted("'", word === 'E' || (this.escapes && word !== 'X'))
         out = word === 'X' ? `\\x${body}` : word === 'B' ? parseInt(body, 2) : body
@@ -258,8 +259,10 @@ export class Script {
     return out
   }
 
-  /** One value in an INSERT. Anything that would have to be worked out comes back as undefined. */
+  /** One value in an INSERT. Anything that has to be worked out goes to the engine, and comes back as undefined if that can't do it either. */
   value(): Value | undefined {
+    this.space()
+    const start = this.i
     let out = this.literal()
     // '2026-01-01'::date is the text with a type after it. Anything else left over is a sum of some kind.
     this.space()
@@ -268,8 +271,10 @@ export class Script {
       this.over([',', ')'])
       out = undefined
     }
+    if (out === undefined && this.worked++ < 20_000) out = workOut(this.text.slice(start, this.i))
     return out
   }
+  private worked = 0
 
   /** The brackets of a CREATE TABLE, with the name already read. */
   table(name: string): TableDef | null {
@@ -377,6 +382,9 @@ export class Script {
   }
 }
 
+/** mysqldump keeps views in comments that only MySQL reads. Their marks can end up around the query. */
+const uncomment = (sql: string) => sql.replace(/\/\*!\d*|\*\//g, ' ')
+
 const COPY_ESCAPES: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v' }
 const uncopy = (field: string): Value =>
   field === '\\N' ? null : field.includes('\\') ? field.replace(/\\(.)/gs, (_, c: string) => COPY_ESCAPES[c] ?? c) : field
@@ -384,7 +392,7 @@ const uncopy = (field: string): Value =>
 /** Reads the tables out of a SQL script, such as the output of pg_dump, mysqldump or .dump. */
 export function readScript(text: string, collector = new Collector()): Collector {
   const s = new Script(text)
-  const tables = new Map<string, RawTable>()
+  let tables = new Map<string, RawTable>()
   const key = (name: string) => name.toLowerCase()
 
   const target = (name: string, columns: string[], width: number): { table: RawTable; at: number[] } => {
@@ -400,8 +408,14 @@ export function readScript(text: string, collector = new Collector()): Collector
     const all = table.columns.map((_, i) => i)
     return { table, at: all.length === width ? all : all.filter((i) => !table.columns[i].derived) }
   }
+  /** Hands a whole statement to the engine. `start` is where it begins, and it hasn't been stepped over yet. */
+  const carryOut = (start: number, otherwise: 'statement' | 'insert' | 'table') => {
+    s.skip()
+    if (!collector.apply(uncomment(text.slice(start, s.i)).replace(/\n\s*GO\s*$/i, ''))) collector.skipped(otherwise)
+    tables = new Map(collector.tables.map((t) => [key(t.name), t]))
+  }
   const constraints = (name: string, def: TableDef) => {
-    if (def.key.length) collector.index(name, def.key)
+    collector.key(name, def.key)
     for (const columns of def.indexes) collector.index(name, columns)
     for (const l of def.links) if (l.columns.length === 1) collector.link(name, l.columns[0], l.toTable, l.toColumns[0] ?? null)
   }
@@ -413,8 +427,17 @@ export function readScript(text: string, collector = new Collector()): Collector
       s.line() // a command for psql, not SQL
       continue
     }
+    const start = s.i
     const word = s.word()
     if (word === 'GO') continue
+    if ((s.batches && ['SET', 'USE', 'PRINT'].includes(word)) || (word === 'SET' && s.peek() === 'IDENTITY_INSERT')) {
+      s.line() // SQL Server doesn't need anything at the end of these, so the next statement is on the next line
+      continue
+    }
+    if (word === 'UPDATE' || word === 'DELETE' || (word === 'TRUNCATE' && collector.tables.some((t) => t.rows.length))) {
+      carryOut(start, 'statement')
+      continue
+    }
     if (word === 'DELIMITER') {
       // MySQL wraps functions and triggers like this. Go to where the delimiter is a semicolon again.
       const back = /^DELIMITER\s+;/gim
@@ -438,6 +461,9 @@ export function readScript(text: string, collector = new Collector()): Collector
         if (def && !tables.has(key(name)) && !name.startsWith('sqlite_')) {
           tables.set(key(name), collector.table(name, def.columns.map((c) => ({ name: c.name, type: declared(c.type), derived: !!c.generated }))))
           constraints(name, def)
+        } else if (!def && /^\s*(AS|SELECT|WITH)\b/i.test(text.slice(s.i, s.i + 40))) {
+          carryOut(start, 'table') // CREATE TABLE … AS SELECT
+          continue
         } else if (!def) collector.skipped('table')
         s.skip()
       } else if (kind === 'INDEX') {
@@ -452,7 +478,13 @@ export function readScript(text: string, collector = new Collector()): Collector
         }
         s.skip()
       } else {
-        if (kind === 'VIEW') collector.skipped('view')
+        if (kind === 'VIEW') {
+          s.take('IF', 'NOT', 'EXISTS')
+          const name = s.name()
+          const body = s.i
+          s.over([';'])
+          collector.view(name, `CREATE OR REPLACE VIEW "${name.replaceAll('"', '""')}" ${uncomment(text.slice(body, s.i))}`)
+        }
         if (['TRIGGER', 'FUNCTION', 'PROCEDURE', 'EVENT'].includes(kind)) s.skipBody()
         else s.skip()
       }
@@ -460,6 +492,10 @@ export function readScript(text: string, collector = new Collector()): Collector
       s.take('IF', 'EXISTS')
       s.take('ONLY')
       const name = s.name()
+      if (/^\s*(ADD\s+(COLUMN\s+)?(?!COLUMN|CONSTRAINT|PRIMARY|UNIQUE|KEY|INDEX|FOREIGN|CHECK|DEFAULT|FULLTEXT|SPATIAL)|DROP\s+COLUMN|RENAME)/i.test(text.slice(s.i, s.i + 60))) {
+        carryOut(start, 'statement')
+        continue
+      }
       while (!s.done && s.text[s.i] !== ';') {
         s.take('WITH', 'CHECK') || s.take('WITH', 'NOCHECK')
         if (s.take('ADD')) {
@@ -481,8 +517,7 @@ export function readScript(text: string, collector = new Collector()): Collector
       }
       if (s.take('OVERRIDING')) s.word(), s.word()
       if (!s.take('VALUES') && !s.take('VALUE')) {
-        collector.skipped('insert')
-        s.skip()
+        carryOut(start, 'insert') // INSERT … SELECT
         continue
       }
       let into: ReturnType<typeof target> | null = null
@@ -504,9 +539,9 @@ export function readScript(text: string, collector = new Collector()): Collector
     } else if (word === 'COPY') {
       const name = s.name()
       const columns = s.names()
-      const start = s.i
+      const options = s.i
       s.skip()
-      const how = s.text.slice(start, s.i)
+      const how = s.text.slice(options, s.i)
       if (!/FROM\s+stdin/i.test(how)) continue
       s.line()
       const end = s.text.startsWith('\\.', s.i) ? s.i : s.text.indexOf('\n\\.', s.i)
@@ -530,5 +565,7 @@ export function readScript(text: string, collector = new Collector()): Collector
     } else if (word) s.skip()
     else s.i++
   }
+  // mysqldump writes its views at the end, in comments that only MySQL reads.
+  if (s.escapes) for (const [, name, query] of text.matchAll(/\/\*!50001 VIEW (`(?:[^`]|``)+`) AS ([^]*?)\*\/;/g)) collector.view(name.slice(1, -1).replaceAll('``', '`'), `CREATE OR REPLACE VIEW ${name} AS ${query}`)
   return collector
 }
